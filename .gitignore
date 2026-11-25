@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+backend/.venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local data, DB, logs, and weights (kept separate from source)
+storage/
+data/
+models/
+.agents/
+.taste-skill/
+*.db
+*.db-shm
+*.db-wal
+.env
+*.log
+*.tmp
+*.bak
