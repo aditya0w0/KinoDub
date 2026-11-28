@@ -85,14 +85,20 @@ class _SocialDetailSheetBodyState extends State<_SocialDetailSheetBody> {
                             color: acc.brandColor,
                             borderRadius: BorderRadius.circular(14),
                           ),
-                          child: Text(
-                            acc.iconGlyph,
-                            style: const TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.w800,
-                              color: CupertinoColors.white,
-                            ),
-                          ),
+                          child: acc.iconData != null
+                              ? Icon(
+                                  acc.iconData,
+                                  size: 22,
+                                  color: CupertinoColors.white,
+                                )
+                              : Text(
+                                  acc.iconGlyph,
+                                  style: const TextStyle(
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w800,
+                                    color: CupertinoColors.white,
+                                  ),
+                                ),
                         ),
                         const SizedBox(width: 12),
                         Expanded(

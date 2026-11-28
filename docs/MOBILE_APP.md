@@ -2,6 +2,23 @@
 
 The Flutter app in `mobile/` controls your KinoDub PC server over local Wi-Fi or Tailscale HTTPS. It lets you upload local videos, share Bilibili links straight from the Android share sheet, switch presets, edit subtitles against live video playback, adjust dubbing mixes, and install new builds over the air from your PC.
 
+## Mobile screenshots
+
+| Studio (Light) | Editor (Dark) | Account (Light) |
+| :---: | :---: | :---: |
+| <img src="screenshots/mobile-studio.png" width="240" alt="Studio tab" /> | <img src="screenshots/mobile-editor.png" width="240" alt="Editor tab" /> | <img src="screenshots/mobile-account.png" width="240" alt="Account tab" /> |
+
+## Mobile-to-PC and OTA flow
+
+```mermaid
+flowchart LR
+    PH["Android Phone (KinoDub App)"] -->|"Local Upload / Bilibili Share + Preset"| API["PC FastAPI Server (Tailscale HTTPS)"]
+    API --> GPU["Single-GPU Worker"]
+    GPU -->|"Thumbnails, H.264 Stream, Segments"| ED["Mobile Editor (50 ms Sync & Remix)"]
+    ED -->|"PATCH Segments / Dubbing Remix / Approve"| API
+    PC["flutter build apk --release"] -->|"GET /api/mobile/version & /apk"| PH
+```
+
 ## App structure
 
 The app opens with a 4-step welcome intro on first launch (stored under `has_seen_onboarding` in `SharedPreferences` and replayable from Account). After onboarding, navigation stays inside three bottom tabs:

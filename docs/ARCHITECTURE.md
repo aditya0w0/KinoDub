@@ -4,6 +4,16 @@ This document describes how KinoDub manages single-GPU VRAM, separates vocals fr
 
 ## Sequential GPU lifecycle and process isolation
 
+```mermaid
+flowchart LR
+    Q["Queued Job Stage"] --> M["ModelManager + NVML Check"]
+    M -->|"Free VRAM >= Model + 2048 MiB"| P["Spawn Isolated Child Process"]
+    P --> R["Run GPU Stage & Save Checkpoint"]
+    R --> X["Child Process Exits"]
+    X --> C["OS & CUDA Driver Reclaim 100% VRAM"]
+    C --> N["Next Pipeline Stage"]
+```
+
 A 12 GB consumer GPU cannot keep an ASR model, vocal separator, speaker diarizer, forced aligner, 28B MoE translator, TTS model, and VSR inpainter resident at once. KinoDub enforces single-model residency in two layers:
 
 1. `ModelManager` (`backend/app/core/model_manager.py`) checks free VRAM through NVML before loading weights and requires `VRAM_SAFETY_MARGIN_MB` (default `2048 MiB`) of headroom above the estimated footprint.
@@ -12,6 +22,19 @@ A 12 GB consumer GPU cannot keep an ASR model, vocal separator, speaker diarizer
 4. Every stage writes checkpoint artifacts to `storage/jobs/<job_id>/stages/`. Retrying a failed job skips completed stages whose output files still exist on disk.
 
 ## Dynamic vocal separation and vocal-free dubbing bed
+
+```mermaid
+flowchart TD
+    S["Input Audio + VAD Segments"] --> T["TIGER-DnR Stem Split"]
+    T --> CPU["CPU Acoustic Triage (RMS Ratio & Clean-Speech Prob)"]
+    CPU -->|"Clean Dialogue"| O["Keep Original Audio for ASR"]
+    CPU -->|"Ambiguous"| L["Laya Multilingual Binary Router"]
+    CPU -->|"Heavy BGM Bleed"| B["BS-RoFormer Vocal Isolation"]
+    L -->|"Route to Clean"| O
+    L -->|"Route to Isolate"| B
+    B --> BED["44.1 kHz Vocal-Free BGM + SFX Bed"]
+    BED --> MIX["Auto-Ducking Mix with Qwen3-TTS Dialogue"]
+```
 
 Running heavy vocal separation on every segment degrades clean speech and slows processing. In `dynamic_cascade` mode (`backend/app/pipeline/stages/source_separation.py`), KinoDub separates audio in three steps:
 

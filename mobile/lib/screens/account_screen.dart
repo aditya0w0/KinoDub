@@ -799,14 +799,20 @@ class _SocialAccountRow extends StatelessWidget {
                 color: account.brandColor,
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Text(
-                account.iconGlyph,
-                style: const TextStyle(
-                  fontSize: 19,
-                  fontWeight: FontWeight.w800,
-                  color: CupertinoColors.white,
-                ),
-              ),
+              child: account.iconData != null
+                  ? Icon(
+                      account.iconData,
+                      size: 19,
+                      color: CupertinoColors.white,
+                    )
+                  : Text(
+                      account.iconGlyph,
+                      style: const TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800,
+                        color: CupertinoColors.white,
+                      ),
+                    ),
             ),
             const SizedBox(width: 12),
             Expanded(

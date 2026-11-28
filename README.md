@@ -4,6 +4,38 @@ KinoDub is a local video translation, subtitling, and voice dubbing studio built
 
 We built and tested KinoDub on Windows 11 with an RTX 4070 (12 GB VRAM) and 32 GB RAM.
 
+## Screenshots
+
+### Web studio
+
+![KinoDub Web Studio Jobs workspace](docs/screenshots/web-studio-jobs.png)
+
+### Flutter mobile companion app
+
+| Studio | Editor | Account |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/mobile-studio.png" width="240" alt="KinoDub mobile Studio screen" /> | <img src="docs/screenshots/mobile-editor.png" width="240" alt="KinoDub mobile Editor screen" /> | <img src="docs/screenshots/mobile-account.png" width="240" alt="KinoDub mobile Account screen" /> |
+
+## System and pipeline flowchart
+
+```mermaid
+flowchart TD
+    A["Local Video or Bilibili URL"] --> B["Web Studio or Flutter Mobile App"]
+    B -->|"REST / WebSocket / Tailscale"| C["FastAPI Server + SQLite Queue"]
+    C --> D["Single-GPU Worker (Isolated Child Processes)"]
+    D --> E["Ingest, 16 kHz WAV & Silero VAD"]
+    E --> F["Dynamic Separation: TIGER-DnR -> Laya -> BS-RoFormer"]
+    F --> G["Qwen3-ASR-1.7B + Fun-ASR Verification"]
+    G --> H["NeMo Diarization + CAM++ Character Registry"]
+    H --> I["Hybrid Emotion Analyzer + Local GGUF Translation"]
+    I --> J{"Human Review?"}
+    J -->|"Yes"| K["Subtitle & Dubbing Editor (Live Preview)"]
+    K --> L["Qwen3-TTS Dubbing + Vocal-Free BGM Mix"]
+    J -->|"Hands-Free"| L
+    L --> M["VSR Watermark & Hardsub Removal + FFmpeg x264"]
+    M --> N["Full-Res MP4, Subtitles & Social Publish"]
+```
+
 ## What KinoDub includes
 
 - A FastAPI backend and single-GPU queue worker (`backend/`) that isolate heavy GPU stages into fresh worker processes so CUDA memory returns to the OS between stages.

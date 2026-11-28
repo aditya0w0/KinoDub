@@ -22,6 +22,7 @@ class SocialAccountAnalytics {
   final String handle;
   final Color brandColor;
   final String iconGlyph;
+  final IconData? iconData;
   final bool connected;
   final int totalViews;
   final String monthlyGrowth;
@@ -38,6 +39,7 @@ class SocialAccountAnalytics {
     required this.handle,
     required this.brandColor,
     required this.iconGlyph,
+    this.iconData,
     required this.connected,
     required this.totalViews,
     required this.monthlyGrowth,
@@ -56,6 +58,7 @@ class SocialAccountAnalytics {
       handle: handle,
       brandColor: brandColor,
       iconGlyph: iconGlyph,
+      iconData: iconData,
       connected: connected ?? this.connected,
       totalViews: totalViews,
       monthlyGrowth: monthlyGrowth,
@@ -171,7 +174,8 @@ class MockSocialAnalyticsRepository implements SocialAnalyticsRepository {
         name: 'Pipe Studio Dubs',
         handle: '@PipeStudioDubs',
         brandColor: Color(0xFFFF0000),
-        iconGlyph: '▶',
+        iconGlyph: 'YT',
+        iconData: CupertinoIcons.play_fill,
         connected: true,
         totalViews: 482000,
         monthlyGrowth: '+12.1%',
@@ -199,7 +203,8 @@ class MockSocialAnalyticsRepository implements SocialAnalyticsRepository {
         name: 'Pipe Dracin Clips',
         handle: '@pipedracin',
         brandColor: Color(0xFF1C1C1E),
-        iconGlyph: '♪',
+        iconGlyph: 'TT',
+        iconData: CupertinoIcons.music_note_2,
         connected: true,
         totalViews: 890000,
         monthlyGrowth: '+24.7%',
@@ -230,7 +235,8 @@ class MockSocialAnalyticsRepository implements SocialAnalyticsRepository {
         name: 'pipe.drama.id',
         handle: '@pipe.drama.id',
         brandColor: Color(0xFFE1306C),
-        iconGlyph: '◎',
+        iconGlyph: 'IG',
+        iconData: CupertinoIcons.camera_fill,
         connected: false,
         totalViews: 345000,
         monthlyGrowth: '+9.5%',
@@ -252,7 +258,7 @@ class MockSocialAnalyticsRepository implements SocialAnalyticsRepository {
         name: 'Pipe Studio Clips',
         handle: '@pipestudioclips',
         brandColor: Color(0xFF1D1D1F),
-        iconGlyph: '𝕏',
+        iconGlyph: 'X',
         connected: false,
         totalViews: 194000,
         monthlyGrowth: '+6.8%',
