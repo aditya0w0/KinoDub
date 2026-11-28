@@ -64,7 +64,9 @@ class ForcedAlignmentStage(PipelineStage):
 
     def run(self, ctx: StageContext) -> StageResult:
         ctx.check_cancelled()
-        asr_data = read_json(ctx.paths.asr_raw_file)
+        use_diarized = bool(ctx.config.get("enable_diarization", False)) and ctx.paths.asr_diarized_file.exists()
+        source_asr_path = ctx.paths.asr_diarized_file if use_diarized else ctx.paths.asr_raw_file
+        asr_data = read_json(source_asr_path)
         segments: list[dict[str, Any]] = asr_data.get("segments", [])
         aligner_model = str(ctx.config.get("aligner_model", ctx.settings.default_aligner_model))
         precision = str(ctx.config.get("precision", ctx.settings.default_torch_dtype))
@@ -88,7 +90,27 @@ class ForcedAlignmentStage(PipelineStage):
             stage=self.name,
         )
 
+        # Resume support for multi-hour jobs: checkpoint every 100 aligned segments
+        partial_path = ctx.paths.stages_dir / "alignment_partial.json"
         aligned_segments: list[dict[str, Any]] = []
+        if partial_path.exists():
+            try:
+                pdata = read_json(partial_path)
+                if (
+                    pdata.get("aligner_model") == aligner_model
+                    and int(pdata.get("total_segments", -1)) == len(segments)
+                    and isinstance(pdata.get("segments"), list)
+                ):
+                    aligned_segments = pdata["segments"]
+                    if aligned_segments:
+                        ctx.log(
+                            f"Resumed forced alignment from checkpoint: {len(aligned_segments)}/{len(segments)} segment(s) already done.",
+                            stage=self.name,
+                        )
+            except Exception:
+                aligned_segments = []
+
+        start_offset = len(aligned_segments)
         with ctx.model_manager.acquire(
             aligner_model,
             stage_name=self.name,
@@ -96,13 +118,15 @@ class ForcedAlignmentStage(PipelineStage):
         ) as aligner:
             ctx.db.update_job(ctx.job_id, active_model=aligner.spec.display_name)
             ctx.log(
-                f"Forced Aligner '{aligner.spec.display_name}' loaded on GPU. Aligning {len(segments)} segment(s)...",
+                f"Forced Aligner '{aligner.spec.display_name}' loaded on GPU. Aligning {max(0, len(segments) - start_offset)} remaining segment(s)...",
                 stage=self.name,
             )
             t_align = time.monotonic()
             last_align_log = t_align
             total_segs = len(segments)
-            for pos, seg in enumerate(segments, start=1):
+            since_ckpt = 0
+            for pos in range(start_offset + 1, total_segs + 1):
+                seg = segments[pos - 1]
                 ctx.check_cancelled()
                 sub_spans = split_alignment_span(seg["start_ms"], seg["end_ms"], seg["text"])
                 token_dicts: list[dict[str, Any]] = []
@@ -143,10 +167,22 @@ class ForcedAlignmentStage(PipelineStage):
                         "aligned_tokens": token_dicts,
                     }
                 )
+                since_ckpt += 1
+                if since_ckpt >= 100 or pos == total_segs:
+                    since_ckpt = 0
+                    write_json_atomic(
+                        partial_path,
+                        {
+                            "aligner_model": aligner_model,
+                            "total_segments": total_segs,
+                            "segments": aligned_segments,
+                        },
+                    )
                 now = time.monotonic()
                 if pos == total_segs or (now - last_align_log) >= 6.0:
                     last_align_log = now
-                    rate = pos / max(0.01, now - t_align)
+                    done_this_run = pos - start_offset
+                    rate = done_this_run / max(0.01, now - t_align)
                     eta = (total_segs - pos) / rate if rate > 0 else None
                     pct = (pos / max(1, total_segs)) * 100.0
                     ctx.log(
@@ -161,10 +197,11 @@ class ForcedAlignmentStage(PipelineStage):
             "aligner_model": aligner_model,
             "sample_rate_hz": sr,
             "max_chunk_sec": MAX_ALIGNMENT_CHUNK_MS // 1000,
-            "source_asr_file": str(ctx.paths.asr_raw_file),
+            "source_asr_file": str(source_asr_path),
             "segments": aligned_segments,
         }
         write_json_atomic(ctx.paths.aligned_file, payload)
+        partial_path.unlink(missing_ok=True)
         ctx.log(f"Forced alignment complete for {len(aligned_segments)} segment(s).", stage=self.name)
         return StageResult(
             status="completed",

@@ -1,13 +1,26 @@
 import type {
+  CharacterRecord,
+  CharactersResponse,
   DashboardResponse,
+  DiarizationResponse,
+  DubbingAudioMode,
+  DubbingManifest,
+  DubbingManifestResponse,
+  DubbingMixConfig,
+  EmotionMeta,
+  EpisodeSpeaker,
   GlossaryEntry,
   HardsubStyle,
   JobLogEntry,
   JobRecord,
   ModelsResponse,
+  PublishAccount,
+  PublishHistoryRecord,
+  PublishPlatform,
   SegmentsResponse,
   SubtitleSegment,
   TranscriptResponse,
+  VoiceProfile,
 } from "./types";
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -100,6 +113,47 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  createJobsFromUrlsBatch: async (payload: {
+    urls: string[];
+    download_quality: "best" | "1080" | "720";
+    cookies_from_browser?: string | null;
+    config: Record<string, unknown>;
+  }) => {
+    try {
+      return await jsonFetch<{ jobs: JobRecord[]; errors: Array<{ url: string; error: string }> }>(
+        "/api/jobs/from-urls-batch",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    } catch (err) {
+      // Seamless fallback if backend hasn't restarted yet during an active GPU job
+      // Note: FastAPI returns 405 Method Not Allowed (matching GET /api/jobs/{job_id}) when the route isn't registered yet
+      if (err instanceof Error && /404|405|Not Found|Method Not Allowed/i.test(err.message)) {
+        const jobs: JobRecord[] = [];
+        const errors: Array<{ url: string; error: string }> = [];
+        for (const u of payload.urls) {
+          try {
+            const res = await api.createJobFromUrl({
+              url: u,
+              download_quality: payload.download_quality,
+              cookies_from_browser: payload.cookies_from_browser,
+              config: { ...payload.config, require_human_review: false },
+            });
+            jobs.push(res.job);
+          } catch (e) {
+            errors.push({ url: u, error: e instanceof Error ? e.message : String(e) });
+          }
+        }
+        if (jobs.length === 0 && errors.length > 0) throw new Error(errors[0].error);
+        return { jobs, errors };
+      }
+      throw err;
+    }
+  },
+
   getTranscript: (jobId: string) =>
     jsonFetch<TranscriptResponse>(`/api/jobs/${jobId}/transcript`),
 
@@ -137,7 +191,9 @@ export const api = {
       start_ms?: number;
       end_ms?: number;
       speaker?: string | null;
+      character_id?: string | null;
       emotion?: string | null;
+      emotion_meta?: EmotionMeta | null;
       is_uncertain?: boolean;
       bleed_suspected?: boolean;
       edited?: boolean;
@@ -190,7 +246,16 @@ export const api = {
 
   approveJob: (
     jobId: string,
-    payload?: { hardsub_mode?: "none" | "id" | "bilingual"; style?: HardsubStyle },
+    payload?: {
+      hardsub_mode?: "none" | "id" | "bilingual";
+      style?: HardsubStyle;
+      remove_watermark?: boolean;
+      enable_dubbing?: boolean;
+      tts_model?: string;
+      dubbing_audio_mode?: DubbingAudioMode;
+      use_voice_cloning?: boolean;
+      dubbing_mix?: DubbingMixConfig;
+    },
   ) =>
     jsonFetch<{ job: JobRecord; exported_files: string[] }>(`/api/jobs/${jobId}/approve`, {
       method: "POST",
@@ -198,6 +263,150 @@ export const api = {
       body: JSON.stringify(payload ?? {}),
     }),
 
+  getJobDiarization: (jobId: string) =>
+    jsonFetch<DiarizationResponse>(`/api/jobs/${jobId}/diarization`),
+
+  assignEpisodeSpeaker: (
+    jobId: string,
+    payload: {
+      speaker_id: string;
+      character_id?: string | null;
+      create_display_name?: string | null;
+      add_reference?: boolean;
+    },
+  ) =>
+    jsonFetch<{
+      job_id: string;
+      speaker_id: string;
+      character_id: string;
+      episode_speaker?: EpisodeSpeaker;
+      updated_segments?: number;
+    }>(`/api/jobs/${jobId}/speakers/assign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  speakerReferenceAudioUrl: (jobId: string, speakerId: string) =>
+    `/api/jobs/${jobId}/speakers/${encodeURIComponent(speakerId)}/reference-audio`,
+
+  listCharacters: () => jsonFetch<CharactersResponse>("/api/characters"),
+
+  createCharacter: (payload: {
+    display_name: string;
+    speaking_style?: string;
+    language?: string;
+    notes?: string;
+  }) =>
+    jsonFetch<{ character: CharacterRecord }>("/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  updateCharacter: (
+    characterId: string,
+    payload: {
+      display_name?: string;
+      speaking_style?: string;
+      language?: string;
+      notes?: string;
+    },
+  ) =>
+    jsonFetch<{ character: CharacterRecord }>(`/api/characters/${characterId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCharacter: (characterId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/characters/${characterId}`, {
+      method: "DELETE",
+    }),
+
+  mergeCharacters: (payload: {
+    source_character_id: string;
+    target_character_id: string;
+  }) =>
+    jsonFetch<{ character: CharacterRecord }>("/api/characters/merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  upsertVoiceProfile: (
+    characterId: string,
+    payload: {
+      tts_model: string;
+      reference_id?: string | null;
+      reference_audio_path?: string | null;
+      language?: string;
+      config?: Record<string, unknown>;
+      notes?: string;
+    },
+  ) =>
+    jsonFetch<{ voice_profile: VoiceProfile }>(`/api/characters/${characterId}/voice-profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  referenceAudioUrl: (refId: string) =>
+    `/api/characters/references/${encodeURIComponent(refId)}/audio`,
+
+  getDubbingManifest: (jobId: string) =>
+    jsonFetch<DubbingManifestResponse>(`/api/jobs/${jobId}/dubbing/manifest`),
+
+  dubbedAudioUrl: (jobId: string, cacheBust?: string | number) =>
+    cacheBust
+      ? `/api/jobs/${jobId}/dubbing/audio?t=${encodeURIComponent(String(cacheBust))}`
+      : `/api/jobs/${jobId}/dubbing/audio`,
+
+  segmentDubAudioUrl: (jobId: string, seqIndex: number, cacheBust?: string | number) =>
+    cacheBust
+      ? `/api/jobs/${jobId}/segments/${seqIndex}/dub-audio?t=${encodeURIComponent(String(cacheBust))}`
+      : `/api/jobs/${jobId}/segments/${seqIndex}/dub-audio`,
+
+  regenerateSegmentDub: (
+    jobId: string,
+    seqIndex: number,
+    payload?: {
+      tts_model?: string;
+      text?: string;
+      emotion?: string;
+      intensity?: number;
+      delivery?: string;
+      reference_audio_path?: string | null;
+      speed?: number;
+    },
+  ) =>
+    jsonFetch<{
+      job_id: string;
+      seq_index: number;
+      dub_audio_path?: string;
+      duration_ms?: number;
+      manifest?: DubbingManifest;
+    }>(`/api/jobs/${jobId}/segments/${seqIndex}/regenerate-dub`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  remixDubbing: (
+    jobId: string,
+    payload: DubbingMixConfig,
+  ) =>
+    jsonFetch<{
+      job_id: string;
+      dubbed_audio_ready?: boolean;
+      manifest: DubbingManifest;
+    }>(`/api/jobs/${jobId}/dubbing/remix`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  thumbnailUrl: (jobId: string) => `/api/jobs/${jobId}/thumbnail`,
   mediaUrl: (jobId: string) => `/api/jobs/${jobId}/media`,
   audioUrl: (jobId: string) => `/api/jobs/${jobId}/audio`,
   outputVideoUrl: (jobId: string, download = false) =>
@@ -235,6 +444,52 @@ export const api = {
 
   deleteGlossary: (entryId: number) =>
     jsonFetch<{ deleted: boolean }>(`/api/glossary/${entryId}`, { method: "DELETE" }),
+
+  listPublishAccounts: () => jsonFetch<{ accounts: PublishAccount[] }>("/api/publish/accounts"),
+
+  upsertPublishAccount: (payload: {
+    id?: string | null;
+    platform: PublishPlatform;
+    label: string;
+    credentials: Record<string, string>;
+    enabled?: boolean;
+  }) =>
+    jsonFetch<{ account: PublishAccount }>("/api/publish/accounts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deletePublishAccount: (accountId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/publish/accounts/${accountId}`, { method: "DELETE" }),
+
+  testPublishAccount: (accountId: string) =>
+    jsonFetch<{ ok: boolean; message: string; account_handle?: string | null; account: PublishAccount }>(
+      `/api/publish/accounts/${accountId}/test`,
+      { method: "POST" },
+    ),
+
+  publishJob: (
+    jobId: string,
+    payload: {
+      account_ids: string[];
+      caption: string;
+      title?: string | null;
+      fb_format?: "auto" | "reel" | "video" | "both";
+      auto_split?: boolean;
+      reel_vertical_pad?: boolean;
+      vertical_top_text?: string;
+      vertical_bottom_text?: string;
+    },
+  ) =>
+    jsonFetch<{ records: PublishHistoryRecord[] }>(`/api/jobs/${jobId}/publish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  getPublishHistory: (jobId: string) =>
+    jsonFetch<{ history: PublishHistoryRecord[] }>(`/api/jobs/${jobId}/publish-history`),
 };
 
 export function formatMs(ms: number): string {

@@ -138,9 +138,11 @@ class TigerDnRSeparatorAdapter(BaseSeparatorAdapter):
         sfx_path = output_dir / "tiger_sfx.wav"
         dialogue_path = output_dir / "dialogue_separated.wav"
 
-        sf.write(str(music_path), out_music, sr)
-        sf.write(str(sfx_path), out_sfx, sr)
-        sf.write(str(dialogue_path), out_dialogue, sr)
+        # Use 64-bit RF64 WAV for >3.5 GB stems so 7-19h episodes never wrap at 32-bit RIFF 4 GB cap
+        wav_fmt = "RF64" if (len(out_music) * 2) > 3_500_000_000 else "WAV"
+        sf.write(str(music_path), out_music, sr, format=wav_fmt, subtype="PCM_16")
+        sf.write(str(sfx_path), out_sfx, sr, format=wav_fmt, subtype="PCM_16")
+        sf.write(str(dialogue_path), out_dialogue, sr, format=wav_fmt, subtype="PCM_16")
         del mono, out_music, out_sfx, out_dialogue, weight_acc
 
         return {
@@ -210,39 +212,125 @@ class BSRoFormerSeparatorAdapter(BaseSeparatorAdapter):
         if not self._is_loaded or self._separator is None:
             raise RuntimeError("BSRoFormerSeparatorAdapter is not loaded.")
 
+        import shutil
+        import tempfile
+        import time
         import torch
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        self._separator.output_dir = str(output_dir)
-        model_inst = getattr(self._separator, "model_instance", None)
-        if model_inst is not None and hasattr(model_inst, "output_dir"):
-            model_inst.output_dir = str(output_dir)
-        with torch.inference_mode():
-            out_files = self._separator.separate(str(audio_path))
-        paths: list[Path] = []
-        for f in out_files:
-            raw_p = Path(f)
-            if raw_p.is_absolute() and raw_p.exists():
-                paths.append(raw_p)
-            elif (output_dir / raw_p.name).exists():
-                paths.append(output_dir / raw_p.name)
-            elif (Path.cwd() / raw_p.name).exists():
-                moved = output_dir / raw_p.name
-                (Path.cwd() / raw_p.name).replace(moved)
-                paths.append(moved)
-            else:
-                paths.append(output_dir / f)
+        canonical_vocals = output_dir / "roformer_vocals.wav"
+        canonical_inst = output_dir / "roformer_instrumental.wav"
 
-        result: dict[str, Path] = {}
-        for p in paths:
-            lower = p.name.lower()
-            if "vocal" in lower:
-                result["dialogue"] = p
-            elif "instrumental" in lower or "music" in lower:
-                result["music"] = p
-        if "dialogue" not in result and paths:
-            result["dialogue"] = paths[0]
-        return result
+        def _separate_single(src_path: Path, dest_dir: Path) -> tuple[Path | None, Path | None]:
+            self._separator.output_dir = str(dest_dir)
+            model_inst = getattr(self._separator, "model_instance", None)
+            if model_inst is not None and hasattr(model_inst, "output_dir"):
+                model_inst.output_dir = str(dest_dir)
+            with torch.inference_mode():
+                out_files = self._separator.separate(str(src_path))
+            paths: list[Path] = []
+            for f in out_files:
+                raw_p = Path(f)
+                if raw_p.is_absolute() and raw_p.exists():
+                    paths.append(raw_p)
+                elif (dest_dir / raw_p.name).exists():
+                    paths.append(dest_dir / raw_p.name)
+                elif (Path.cwd() / raw_p.name).exists():
+                    moved = dest_dir / raw_p.name
+                    (Path.cwd() / raw_p.name).replace(moved)
+                    paths.append(moved)
+                else:
+                    paths.append(dest_dir / f)
+            voc_p: Path | None = None
+            inst_p: Path | None = None
+            for p in paths:
+                lower = p.name.lower()
+                if "vocal" in lower:
+                    voc_p = p
+                elif "instrumental" in lower or "music" in lower:
+                    inst_p = p
+            if voc_p is None and paths:
+                voc_p = paths[0]
+            return voc_p, inst_p
+
+        info = sf.info(str(audio_path))
+        sr = int(info.samplerate)
+        total_frames = int(info.frames)
+        dur_sec = total_frames / float(max(1, sr))
+        chunk_sec = 600.0  # Stream 10-minute windows for long episodes to avoid RAM spikes & 4GB RIFF overflow
+
+        if dur_sec <= chunk_sec + 5.0:
+            if progress_callback:
+                progress_callback(0, 1, 0.0)
+            t0 = time.monotonic()
+            voc_p, inst_p = _separate_single(audio_path, output_dir)
+            result: dict[str, Path] = {}
+            if voc_p is not None and voc_p.exists():
+                if voc_p.resolve() != canonical_vocals.resolve():
+                    voc_p.replace(canonical_vocals)
+                result["dialogue"] = canonical_vocals
+            if inst_p is not None and inst_p.exists():
+                if inst_p.resolve() != canonical_inst.resolve():
+                    inst_p.replace(canonical_inst)
+                result["music"] = canonical_inst
+            if progress_callback:
+                progress_callback(1, 1, time.monotonic() - t0)
+            return result
+
+        # Long-episode chunked streaming (constant RAM + RF64 safe > 4GB)
+        chunk_frames = int(round(chunk_sec * sr))
+        n_chunks = max(1, int(np.ceil(total_frames / float(chunk_frames))))
+        est_bytes = total_frames * 2 * 2
+        wav_fmt = "RF64" if est_bytes > 3_500_000_000 else "WAV"
+        tmp_voc = output_dir / "roformer_vocals.tmp.wav"
+        tmp_inst = output_dir / "roformer_instrumental.tmp.wav"
+        t0 = time.monotonic()
+        if progress_callback:
+            progress_callback(0, n_chunks, 0.0)
+
+        with tempfile.TemporaryDirectory(prefix="pipe_roformer_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            with (
+                sf.SoundFile(str(audio_path), mode="r") as in_sf,
+                sf.SoundFile(str(tmp_voc), mode="w", samplerate=sr, channels=2, subtype="PCM_16", format=wav_fmt) as v_sf,
+                sf.SoundFile(str(tmp_inst), mode="w", samplerate=sr, channels=2, subtype="PCM_16", format=wav_fmt) as i_sf,
+            ):
+                for idx in range(n_chunks):
+                    raw = in_sf.read(chunk_frames, dtype="float32", always_2d=True)
+                    if raw.shape[0] == 0:
+                        break
+                    if raw.shape[1] == 1:
+                        raw = np.repeat(raw, 2, axis=1)
+                    elif raw.shape[1] > 2:
+                        raw = raw[:, :2]
+                    chunk_in = tmp_dir / f"chunk_{idx:04d}.wav"
+                    chunk_out = tmp_dir / f"out_{idx:04d}"
+                    chunk_out.mkdir(parents=True, exist_ok=True)
+                    sf.write(str(chunk_in), raw, sr, subtype="PCM_16")
+                    voc_c, inst_c = _separate_single(chunk_in, chunk_out)
+                    n_exp = raw.shape[0]
+                    for src_c, dst_sf in ((voc_c, v_sf), (inst_c, i_sf)):
+                        if src_c is not None and src_c.exists():
+                            arr, c_sr = sf.read(str(src_c), dtype="float32", always_2d=True)
+                            if arr.shape[1] == 1:
+                                arr = np.repeat(arr, 2, axis=1)
+                            elif arr.shape[1] > 2:
+                                arr = arr[:, :2]
+                            if arr.shape[0] < n_exp:
+                                arr = np.pad(arr, ((0, n_exp - arr.shape[0]), (0, 0)))
+                            elif arr.shape[0] > n_exp:
+                                arr = arr[:n_exp]
+                            dst_sf.write(np.clip(arr, -1.0, 1.0))
+                        else:
+                            dst_sf.write(np.zeros((n_exp, 2), dtype=np.float32))
+                    chunk_in.unlink(missing_ok=True)
+                    shutil.rmtree(chunk_out, ignore_errors=True)
+                    if progress_callback:
+                        progress_callback(idx + 1, n_chunks, time.monotonic() - t0)
+
+        tmp_voc.replace(canonical_vocals)
+        tmp_inst.replace(canonical_inst)
+        return {"dialogue": canonical_vocals, "music": canonical_inst}
 
     def unload(self) -> None:
         if self._separator is not None:

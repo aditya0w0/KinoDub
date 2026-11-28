@@ -76,12 +76,18 @@ class Settings(BaseSettings):
     default_secondary_asr_model: str = "fun-asr-nano"
     default_lightweight_asr_model: str = "sensevoice-small"
     default_aligner_model: str = "qwen3-forced-aligner-0.6b"
+    default_diarization_model: str = "nemotron-3-diarization"
+    default_speaker_embedding_model: str = "campp-3dspeaker"
+    default_emotion_model: str = "drama-emotion-hybrid"
+    default_tts_model: str = "qwen3-tts-1.7b-custom"
 
     # GGUF Translation Defaults
     gguf_backend: Literal["auto", "llama_server", "ollama", "llama_cpp", "transformers_gguf"] = "auto"
     llama_server_path: str = ""
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_gguf_model: str = ""
+    checker_gguf_model: str = ""
+    checker_reasoning_budget: int = 256
     gguf_n_ctx: int = 8192
     gguf_n_gpu_layers: int = -1
     gguf_n_cpu_moe: int = 6
@@ -96,6 +102,7 @@ class Settings(BaseSettings):
     vad_speech_pad_ms: int = 80
     asr_chunk_max_sec: float = 28.0
     asr_chunk_overlap_sec: float = 1.5
+    keep_lyrics: bool = False
 
     def resolved_storage_dir(self) -> Path:
         p = self.storage_dir
@@ -116,6 +123,11 @@ class Settings(BaseSettings):
         p = self.laya_learner_dir
         if not p.is_absolute():
             p = (REPO_ROOT / p).resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def resolved_characters_dir(self) -> Path:
+        p = self.resolved_storage_dir() / "characters"
         p.mkdir(parents=True, exist_ok=True)
         return p
 

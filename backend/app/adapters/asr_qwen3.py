@@ -130,8 +130,19 @@ class Qwen3ASRAdapter(BaseASRAdapter):
         if context_str:
             kwargs["context"] = context_str
 
-        with torch.inference_mode():
-            results = self._model.transcribe(**kwargs)
+        try:
+            with torch.inference_mode():
+                results = self._model.transcribe(**kwargs)
+        except (IndexError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+                raise
+            logger.warning(
+                "Qwen3-ASR skipped degenerate audio chunk '%s' due to %s: %s",
+                audio_path,
+                type(exc).__name__,
+                exc,
+            )
+            return ASRChunkResult(text="", raw_text="", language=language, confidence=None)
 
         if not results:
             return ASRChunkResult(text="", raw_text="", language=language)
@@ -183,8 +194,35 @@ class Qwen3ASRAdapter(BaseASRAdapter):
         if context_str:
             kwargs["context"] = context_str
 
-        with torch.inference_mode():
-            results = self._model.transcribe(**kwargs)
+        try:
+            with torch.inference_mode():
+                results = self._model.transcribe(**kwargs)
+        except (IndexError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+                raise
+            if len(audio_paths) == 1:
+                logger.warning(
+                    "Qwen3-ASR skipped degenerate audio chunk '%s' due to %s: %s",
+                    audio_paths[0],
+                    type(exc).__name__,
+                    exc,
+                )
+                return [ASRChunkResult(text="", raw_text="", language=language, confidence=None)]
+            logger.warning(
+                "Qwen3-ASR batch (%d chunks) hit %s (%s); retrying chunks individually...",
+                len(audio_paths),
+                type(exc).__name__,
+                exc,
+            )
+            return [
+                self.transcribe_chunk(
+                    p,
+                    language=language,
+                    hotwords=hotwords,
+                    context_prompt=context_prompt,
+                )
+                for p in audio_paths
+            ]
 
         out: list[ASRChunkResult] = []
         for item in results:
@@ -273,8 +311,19 @@ class Qwen3ForcedAlignerAdapter(BaseAlignerAdapter):
         import torch
 
         qwen_lang = _map_qwen_language(language) or "Chinese"
-        with torch.inference_mode():
-            results = self._model.align(audio=audio_path, text=text, language=qwen_lang)
+        try:
+            with torch.inference_mode():
+                results = self._model.align(audio=audio_path, text=text, language=qwen_lang)
+        except (IndexError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+                raise
+            logger.warning(
+                "Qwen3-ForcedAligner skipped degenerate chunk '%s' due to %s: %s",
+                audio_path,
+                type(exc).__name__,
+                exc,
+            )
+            return []
 
         tokens: list[AlignedToken] = []
         if not results:

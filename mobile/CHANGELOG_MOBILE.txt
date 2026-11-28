@@ -1,0 +1,6 @@
+Pipe Studio v2.2.0 (UX Polish & Playback Sync Fix)
+- Fixed video preview timestamp jump/drift during playback, scrubbing & pause (smooth 50ms monotonic sync + seek guard)
+- Upgraded Subtitle Track (SUB) to match reference text-labeled cue pills + Dubbing waveform strip
+- Simplified bottom bar to 3 clean tabs: Studio | Editor | Account (matching reference)
+- Moved Voice Cast Registry, OTA Update & PC Server Settings cleanly into Account's bottom section
+- Polished Studio Large Title header, Start Project card & Video Job Card proportions to match reference

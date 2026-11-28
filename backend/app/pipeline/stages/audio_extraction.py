@@ -104,6 +104,8 @@ def run_ffmpeg_extract(ffmpeg_bin: str, input_path: Path, output_wav: Path, *, s
         str(sample_rate),
         "-ac",
         str(channels),
+        "-rf64",
+        "auto",
         str(output_wav),
     ]
     try:

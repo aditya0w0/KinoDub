@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 backend/.venv/
+backend/bin/
 .pytest_cache/
 
 # Node / Frontend
@@ -11,10 +12,16 @@ frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 
-# Local data, DB, logs, and weights (kept separate from source)
+# Flutter / Mobile build outputs
+mobile/build/
+mobile/.dart_tool/
+*.apk
+
+# Local data, DB, logs, external checkouts, and model weights
 storage/
 data/
 models/
+bonsai-llama.cpp/
 .agents/
 .taste-skill/
 *.db
@@ -24,3 +31,8 @@ models/
 *.log
 *.tmp
 *.bak
+
+# Local scratch benchmarks and audit dumps
+eval_report_*.md
+*_neon_audited.srt
+scripts/benchmark_drama_dubbing_results.json

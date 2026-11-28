@@ -1,19 +1,23 @@
-import { useEffect, useState } from "react";
-import { BookOpen, Film, Moon, SlidersHorizontal, Sun, Subtitles } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { BookOpen, Film, Moon, Sun, Subtitles, Users } from "lucide-react";
 import { api } from "./api";
 import { SystemDrawer } from "./components/SystemDrawer";
+import { CharactersPage } from "./pages/CharactersPage";
 import { GlossaryPage } from "./pages/GlossaryPage";
 import { JobsPage } from "./pages/JobsPage";
 import { TranscriptEditorPage } from "./pages/TranscriptEditorPage";
 import type { DashboardResponse, HardsubProgress, JobRecord, ModelsResponse } from "./types";
 
-type Tab = "jobs" | "editor" | "glossary";
+type Tab = "jobs" | "editor" | "characters" | "glossary";
 
 function readInitialRoute(): { tab: Tab; jobId: string | null } {
   const params = new URLSearchParams(window.location.search);
   const jobId = params.get("jobId");
   if (window.location.pathname === "/editor" || jobId) {
     return { tab: "editor", jobId };
+  }
+  if (window.location.pathname === "/characters") {
+    return { tab: "characters", jobId: null };
   }
   if (window.location.pathname === "/glossary") {
     return { tab: "glossary", jobId: null };
@@ -65,6 +69,8 @@ export default function App() {
     if (nextTab === "editor") {
       const qs = targetId ? `?jobId=${encodeURIComponent(targetId)}` : "";
       window.history.replaceState(null, "", `/editor${qs}`);
+    } else if (nextTab === "characters") {
+      window.history.replaceState(null, "", "/characters");
     } else if (nextTab === "glossary") {
       window.history.replaceState(null, "", "/glossary");
     } else if (window.location.pathname !== "/") {
@@ -149,42 +155,64 @@ export default function App() {
   const workerOnline = dashboard?.worker.status === "online";
   const vramUsedGb = ((dashboard?.hardware.vram_used_mb ?? 0) / 1024).toFixed(1);
   const vramTotalGb = ((dashboard?.hardware.vram_total_mb ?? 0) / 1024).toFixed(0);
+  const gpuName = dashboard?.hardware.gpu_name || "GPU";
+  const engineBusy = dashboard?.model_status.state === "loaded" || dashboard?.model_status.state === "loading";
   const systemLabel = !wsConnected
     ? "Offline"
     : !workerOnline
-      ? "Worker off"
-      : `${vramUsedGb}/${vramTotalGb} GB`;
+      ? "Engine Paused"
+      : engineBusy
+        ? "Engine Active"
+        : "Engine Ready";
+  const systemTooltip = !wsConnected
+    ? "Backend disconnected"
+    : `${gpuName}: ${vramUsedGb} / ${vramTotalGb} GB VRAM (${dashboard?.hardware.gpu_utilization_pct ?? 0}% util)`;
+
+  const handleCloseSystem = useCallback(() => setSystemOpen(false), []);
 
   const navItems: Array<{ id: Tab; label: string; icon: typeof Film; badge?: number }> = [
     { id: "jobs", label: "Jobs", icon: Film, badge: activeCount > 0 ? activeCount : undefined },
     { id: "editor", label: "Editor", icon: Subtitles },
+    { id: "characters", label: "Characters", icon: Users },
     { id: "glossary", label: "Glossary", icon: BookOpen },
   ];
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-[var(--bg)] text-[var(--ink)]">
+    <div
+      className={`overflow-x-hidden bg-[var(--bg)] text-[var(--ink)] ${
+        tab === "editor"
+          ? "h-[100dvh] overflow-hidden flex flex-col"
+          : "min-h-screen"
+      }`}
+    >
       <a href="#main-content" className="skip-link">
         Skip to content
       </a>
 
-      <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface)]">
+      <header
+        className="sticky top-0 z-40 shrink-0 backdrop-blur-xl border-b border-[var(--hairline)]"
+        style={{ backgroundColor: "var(--nav-bg)" }}
+      >
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
-          {/* Left: Brand mark + Desktop nav */}
+          {/* Left: Brand mark + macOS Segmented Pill Navigation */}
           <div className="flex items-center gap-6 min-w-0">
             <button
               type="button"
               onClick={() => navigate("jobs")}
-              className="flex items-center gap-2.5 text-left"
+              className="flex items-center gap-2.5 text-left transition-transform duration-200 active:scale-[0.98]"
               aria-label="Pipe home"
             >
               <span
-                className="h-5 w-1 rounded-sm bg-[var(--accent)]"
+                className="h-5 w-1.5 rounded-full bg-[var(--accent)]"
                 aria-hidden="true"
               />
-              <span className="text-base font-bold tracking-tight">Pipe</span>
+              <span className="text-base font-semibold tracking-tight">Pipe</span>
             </button>
 
-            <nav aria-label="Primary" className="hidden md:flex items-center gap-1">
+            <nav
+              aria-label="Primary"
+              className="hidden md:inline-flex items-center rounded-full bg-[var(--pill-bg)] p-1"
+            >
               {navItems.map(({ id, label, badge }) => {
                 const active = tab === id;
                 return (
@@ -193,23 +221,17 @@ export default function App() {
                     type="button"
                     aria-current={active ? "page" : undefined}
                     onClick={() => navigate(id)}
-                    className={`relative flex min-h-[40px] items-center gap-2 rounded-md px-3 text-sm transition-colors ${
+                    className={`flex min-h-[34px] items-center gap-2 rounded-full px-4 text-xs transition-all duration-200 ease-out active:scale-[0.98] ${
                       active
-                        ? "font-semibold text-[var(--ink)] bg-[var(--surface-2)]"
-                        : "font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)]/60"
+                        ? "bg-[var(--seg-active)] font-semibold text-[var(--ink)] shadow-sm"
+                        : "font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]"
                     }`}
                   >
                     <span>{label}</span>
                     {badge !== undefined && (
-                      <span className="rounded px-1.5 py-0.5 text-[11px] font-semibold mono bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                      <span className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold mono bg-[var(--accent-soft)] text-[var(--accent-ink)]">
                         {badge}
                       </span>
-                    )}
-                    {active && (
-                      <span
-                        className="absolute inset-x-3 -bottom-[9px] h-[2px] bg-[var(--accent)]"
-                        aria-hidden="true"
-                      />
                     )}
                   </button>
                 );
@@ -217,16 +239,16 @@ export default function App() {
             </nav>
           </div>
 
-          {/* Right: Compact System Status + Theme Toggle */}
+          {/* Right: Subtle Engine Status Pill + Theme Toggle */}
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setSystemOpen(true)}
               aria-expanded={systemOpen}
-              aria-label={`System status: ${systemLabel}. Open hardware panel`}
-              className="btn-secondary flex min-h-[40px] items-center gap-2 px-3 text-xs mono"
+              title={systemTooltip}
+              aria-label={`${systemLabel}. ${systemTooltip}. Open system drawer`}
+              className="apple-pill flex min-h-[38px] items-center gap-2 px-3.5 text-xs"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
               <span
                 className={`h-2 w-2 rounded-full ${
                   !wsConnected
@@ -244,7 +266,7 @@ export default function App() {
               type="button"
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
               aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              className="btn-secondary flex h-10 w-10 items-center justify-center"
+              className="apple-pill flex h-9 w-9 items-center justify-center"
             >
               {theme === "dark" ? (
                 <Sun className="h-4 w-4" aria-hidden="true" />
@@ -258,7 +280,11 @@ export default function App() {
 
       <main
         id="main-content"
-        className="mx-auto max-w-7xl px-4 py-5 pb-24 sm:px-6 md:pb-10"
+        className={`mx-auto w-full max-w-7xl px-3 sm:px-6 ${
+          tab === "editor"
+            ? "flex-1 min-h-0 overflow-hidden py-2 sm:py-3 pb-[calc(62px+env(safe-area-inset-bottom))] md:pb-4"
+            : "py-4 sm:py-5 pb-[calc(76px+env(safe-area-inset-bottom))] md:pb-10"
+        }`}
       >
         {tab === "jobs" && (
           <JobsPage
@@ -283,15 +309,18 @@ export default function App() {
           />
         )}
 
+        {tab === "characters" && <CharactersPage />}
+
         {tab === "glossary" && <GlossaryPage />}
       </main>
 
       {/* Mobile Bottom Navigation (< md) */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border)] bg-[var(--surface)] md:hidden pb-[env(safe-area-inset-bottom)]"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--hairline)] backdrop-blur-xl md:hidden pb-[env(safe-area-inset-bottom)]"
+        style={{ backgroundColor: "var(--nav-bg)" }}
       >
-        <div className="grid grid-cols-3">
+        <div className="grid grid-cols-4">
           {navItems.map(({ id, label, icon: Icon, badge }) => {
             const active = tab === id;
             return (
@@ -327,7 +356,7 @@ export default function App() {
 
       <SystemDrawer
         open={systemOpen}
-        onClose={() => setSystemOpen(false)}
+        onClose={handleCloseSystem}
         hardware={dashboard?.hardware ?? null}
         modelStatus={dashboard?.model_status ?? null}
         worker={dashboard?.worker ?? null}

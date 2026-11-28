@@ -1,100 +1,129 @@
 # Architecture and API Reference
 
-This document explains how Pipe manages GPU memory, handles noisy BGM tracks, arbitrates ASR output, renders hardsubs, and exposes its local HTTP and WebSocket API.
+This document describes how KinoDub manages single-GPU VRAM, separates vocals from background audio, tracks drama speakers and emotion, synthesizes multi-speaker dubbing, removes watermarks and burned-in subtitles, and serves its HTTP and WebSocket API.
 
-## Sequential GPU lifecycle
+## Sequential GPU lifecycle and process isolation
 
-Consumer 12 GB GPUs cannot hold an ASR model, vocal separator, forced aligner, and 28B MoE translation model at the same time. `ModelManager` (`backend/app/core/model_manager.py`) enforces a strict single-resident policy:
+A 12 GB consumer GPU cannot keep an ASR model, vocal separator, speaker diarizer, forced aligner, 28B MoE translator, TTS model, and VSR inpainter resident at once. KinoDub enforces single-model residency in two layers:
 
-1. Before loading a model, the manager checks free VRAM via NVML and requires `VRAM_SAFETY_MARGIN_MB` (default `2048 MiB`) headroom above estimated model usage.
-2. Each stage acquires its adapter inside a context manager (`with ctx.model_manager.acquire(...) as adapter:`).
-3. On exit, the adapter unloads weights to CPU or terminates its external `llama-server` child process tree, runs `gc.collect()`, `torch.cuda.synchronize()`, `torch.cuda.empty_cache()`, and `torch.cuda.ipc_collect()`, then records recovered VRAM.
-4. Job cancellation uses recursive process-tree termination (`psutil`) so cancelling mid-stage stops `llama-server.exe` or FFmpeg immediately and frees GPU memory.
+1. `ModelManager` (`backend/app/core/model_manager.py`) checks free VRAM through NVML before loading weights and requires `VRAM_SAFETY_MARGIN_MB` (default `2048 MiB`) of headroom above the estimated footprint.
+2. When `isolate_gpu_stages=True` (enabled in the live queue worker), `PipelineOrchestrator` spawns a clean child Python process (`app.pipeline.stage_runner`) for each heavy GPU stage (`source_separation`, `asr`, `diarization`, `alignment`, `translation`, `dubbing`). When the child exits, the OS and CUDA driver reclaim 100% of VRAM and prevent PyTorch caching-allocator fragmentation across long runs.
+3. On stage completion or cancellation, `_kill_process_tree()` terminates subprocess trees recursively with `psutil` so external `llama-server.exe` or FFmpeg processes stop immediately.
+4. Every stage writes checkpoint artifacts to `storage/jobs/<job_id>/stages/`. Retrying a failed job skips completed stages whose output files still exist on disk.
 
-## Dynamic dual-separation cascade
+## Dynamic vocal separation and vocal-free dubbing bed
 
-Running heavy vocal separation on every segment degrades clean dialogue and wastes time. When `Clean BGM` is enabled in `dynamic_cascade` mode (`backend/app/pipeline/stages/source_separation.py`), Pipe uses three stages:
+Running heavy vocal separation on every segment degrades clean speech and slows processing. In `dynamic_cascade` mode (`backend/app/pipeline/stages/source_separation.py`), KinoDub separates audio in three steps:
 
-1. **Acoustic triage (CPU):** After `TIGER-DnR` splits dialogue, music, and SFX stems, each VAD segment is measured for music-to-dialogue RMS ratio, CPU Silero clean-speech probability (`vad_clean_speech_prob`), spectral flatness, and spectral centroid. Clearly clean segments stay on original audio; heavy BGM bleed segments escalate directly to `BS-RoFormer`.
-2. **Laya multilingual routing:** Ambiguous segments pass to `LayaDecisionAdapter` (`backend/app/adapters/decision_laya.py`), which asks strict two-option routing questions (`A`/`B`) with abstain gating. Segments with strong vocal probability (`vad_clean_speech_prob >= 0.50`) are never hard-dropped by Laya. After `BS-RoFormer` runs, if the RoFormer transcript closely matches original audio (`similarity >= 0.80`), the bleed flag clears automatically.
-3. **Human-in-the-loop learning:** In the editor, clicking `Confirm Clean` or `Drop BGM` calls `POST /api/jobs/{job_id}/segments/{seq_index}/audio-feedback`. The backend persists the labeled example synchronously to `data/laya_multilingual_learner/hitl_audio_feedback.jsonl` and updates a cached background `laya.Learner` thread so the UI stays responsive.
+1. Acoustic triage on CPU: `TIGER-DnR` splits dialogue, music, and SFX stems. A CPU analyzer scores each VAD segment for music-to-dialogue RMS ratio, clean-speech probability (`vad_clean_speech_prob`), spectral flatness, and spectral centroid. Clean lines stay on original audio; noisy lines escalate to `BS-RoFormer`.
+2. Multilingual routing: ambiguous segments go to `LayaDecisionAdapter` (`backend/app/adapters/decision_laya.py`), which runs binary routing (`A`/`B`) with abstain gating. Segments with `vad_clean_speech_prob >= 0.50` are never hard-dropped. If the RoFormer transcript matches original audio (`similarity >= 0.80`), the bleed flag clears automatically.
+3. Human feedback loop: clicking `Confirm Clean` or `Drop BGM` in the web editor calls `POST /api/jobs/{job_id}/segments/{seq_index}/audio-feedback`, saving labeled examples to `data/laya_multilingual_learner/hitl_audio_feedback.jsonl` and updating a background learner thread.
 
-## ASR hotword scoping and echo guard
+When dubbing is enabled with `dubbing_vocal_free_bed=true` (enabled in the `Studio` and `Balance` presets), `BS-RoFormer` also produces a 44.1 kHz vocal-free instrumental stem (`roformer_instrumental_44k`). For long episodes, the separator processes audio in 10-minute RF64 chunks to avoid memory spikes. Mixing dubbed dialogue over this stem removes original Chinese speech bleed while preserving background music and sound effects.
 
-Large global glossaries (50+ character names) can cause `Qwen3-ASR-1.7B` to echo its comma-separated `context` string verbatim on very short noisy blips. Pipe prevents this in two places:
+## ASR guards, singing gate, and hotword scoping
 
-- `ASRStage` (`backend/app/pipeline/stages/asr.py`) sends job-scoped glossary terms plus global terms that appear in the video title to Qwen3-ASR (capped at 20 terms), while still passing the full global glossary to the LLM translator.
-- `Qwen3ASRAdapter` (`backend/app/adapters/asr_qwen3.py`) checks every chunk output with `_is_hotword_echo()` and clears outputs that predominantly repeat the injected hotword list.
+- `ASRStage` (`backend/app/pipeline/stages/asr.py`) scopes Qwen3-ASR hotwords to job-specific glossary terms plus global terms found in the video title (capped at 20 terms), while sending the full global glossary to the translator.
+- `Qwen3ASRAdapter` (`backend/app/adapters/asr_qwen3.py`) runs `_is_hotword_echo()` on every chunk and discards outputs that repeat the injected hotword string on silent or noisy blips.
+- `singing_gate.py` filters background theme songs when `keep_lyrics=false` so opening and ending songs do not pollute dialogue subtitles.
 
-## Translation and subtitle timing
+## Diarization, character registry, and emotion analysis
 
-`TranslationStage` (`backend/app/pipeline/stages/translation.py`) translates from the immutable Chinese transcript (`stages/asr_raw.json` or `stages/aligned.json`) in batches with a configurable sliding context window (`translation_context_window`, default `4`) and checkpoints progress to `stages/translation_partial.json` after every batch so long videos can resume cleanly.
+1. `DiarizationStage` (`backend/app/pipeline/stages/diarization.py`) labels speaker turns with `diarization_nemotron.py` and extracts speaker embeddings with `speaker_campp.py` (`CAM++`).
+2. `CharacterRegistry` (`backend/app/pipeline/character_registry.py`) matches episode speakers against saved characters in SQLite (`characters`, `character_references`, `episode_speakers`) so recurring drama characters keep the same voice profile across episodes.
+3. `emotion_analyzer.py` combines Chinese drama lexicon cues with acoustic pitch, energy, and pause features to label each line across 12 emotions and 9 delivery styles for expressive TTS acting.
 
-The system prompt in `GGUFTranslatorAdapter` (`backend/app/adapters/translator_gguf.py`) injects:
+## Drama translation and subtitle pacing
 
-- The video title for franchise and character homophone disambiguation.
-- The active glossary (global entries plus job-specific overrides).
-- Speaker-perspective rules so classical first-person references (`为师`, `属下`, `末将`, `臣`, `本座`, `人家`) stay first-person instead of flipping to second-person vocatives.
+`TranslationStage` (`backend/app/pipeline/stages/translation.py`) translates from the immutable Chinese transcript (`stages/asr_raw.json` or `stages/aligned.json`) in batches with a sliding context window (`translation_context_window`, default `4`) and checkpoints progress to `stages/translation_partial.json` after every batch.
 
-Before export, `smooth_subtitle_timings()` (`backend/app/pipeline/stages/subtitle.py`) extends overly brief cues toward a natural reading pace (~17 characters per second, 1.1 s minimum for dialogue, 0.85 s for short interjections) with lead-in, linger, and anti-flicker gap bridging without overlapping adjacent cues.
+`GGUFTranslatorAdapter` (`backend/app/adapters/translator_gguf.py`) injects the video title, active glossary, and classical Chinese first-person perspective rules (`为师`, `属下`, `末将`, `臣`, `本座`, `人家`) so self-references do not flip into second-person vocatives. When dubbing is active and `dubbing_auto_shorten=true`, lines that exceed their acoustic time budget are shortened with `shorten_for_dubbing()`.
 
-## Native-resolution hardsub rendering
+Before export, `smooth_subtitle_timings()` (`backend/app/pipeline/stages/subtitle.py`) adjusts brief cues toward a comfortable reading pace (~17 characters per second, 1.1 s minimum for dialogue, 0.85 s for short interjections) with anti-flicker gap bridging and zero overlap.
 
-`HardsubRenderStage` (`backend/app/pipeline/stages/hardsub.py`) always reads the original downloaded or uploaded file from `input/` (never the 720p web preview proxy).
+## Multi-speaker dubbing and live remixing
 
-- `ffprobe` reads the exact source width and height, which sets `PlayResX` and `PlayResY` in `exports/final.ass`.
-- Default `.ass` styling scales from 1080p baselines (`Arial` bold `FontSize=54`, `Outline=2.5`, `Shadow=1.0`, `MarginV=12%` of video height or `130 px` at 1080p) so subtitles sit above letterbox bars and mobile player controls. Both font size and vertical offset percentage (`margin_v_pct`) can be adjusted in the Burn modal.
-- FFmpeg encodes with `libx264 -crf 18 -preset medium -pix_fmt yuv420p` and copies MP4-compatible audio streams untouched (`-c:a copy`, falling back to `aac -b:a 192k` for Opus or FLAC audio).
-- Downloads use RFC 5987 UTF-8 `Content-Disposition` headers with HTTP Range (`206 Partial Content`) support so non-ASCII filenames download and seek cleanly.
+`DubbingStage` (`backend/app/pipeline/stages/dubbing.py`) supports pluggable local TTS engines:
+
+- `qwen3-tts-1.7b-custom` (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, default for expressive emotion acting)
+- `qwen3-tts-1.7b` (voice cloning)
+- `qwen3-tts-0.6b` (faster lower-VRAM model used by the `Low` preset)
+- `cosyvoice3-0.5b`
+- `chatterbox-multilingual`
+
+To keep consecutive lines from colliding, the scheduler computes each turn's `available_span_ms` and `hard_end_ms` across both same-speaker and non-overlapping chronological cross-speaker turns. Time stretching caps at `DEFAULT_MAX_STRETCH_RATIO = 1.38` for normal pacing and `DEFAULT_OVERFLOW_HARD_CAP = 1.65` before truncation.
+
+`mix_dubbed_soundtrack()` combines the synthesized dialogue stem with the vocal-free BGM and SFX bed using configurable `dialogue_gain_db`, `bgm_gain_db`, and `ducking_db`. Calling `POST /api/jobs/{job_id}/dubbing/remix` re-mixes the saved dialogue stem immediately without re-running TTS.
+
+## VSR watermark removal and native-resolution hardsubs
+
+When `remove_watermark` or `remove_hardsubs` is enabled, `vsr_watermark.py` cleans frames before final encoding:
+
+- Watermark detection checks signed Sobel edge-direction coherence and temporal luminance variance (`luma_std`) to avoid false-positive masks on short clips.
+- Bottom-left corner badges (including square channel icons) are unified up to 30% width with upward icon padding.
+- Dynamic Chinese hardsubs are scanned across the full lower band (`h & ~1`) with `dil_k=27` and `dark_k=13` for tall 4K overlays, cached per reused frame, and padded with replicated edge pixels so white border text never reflects into masked regions.
+- Inference micro-batches frames (`_run_model_chunked`) to stay inside 12 GB VRAM while draining FFmpeg `stderr` on a background daemon thread so pipe buffers never deadlock.
+
+`HardsubRenderStage` (`backend/app/pipeline/stages/hardsub.py`) reads the original full-resolution input file, sets `.ass` `PlayResX` and `PlayResY` from `ffprobe`, encodes with `libx264 -crf 18 -preset medium -pix_fmt yuv420p`, and muxes audio according to `dubbing_audio_mode` (`dual`, `replace`, or `export_only`).
 
 ## REST and WebSocket API
 
 Base URL defaults to `http://127.0.0.1:8000`.
 
-### System and telemetry
+### System, telemetry, and mobile OTA
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Health check |
-| `GET` | `/api/system/status` | GPU, RAM, disk, model state, and worker status |
+| `GET` | `/api/system/status` | GPU, RAM, disk, active model, and worker state |
 | `POST` | `/api/system/worker/start` | Start background GPU worker |
 | `POST` | `/api/system/worker/stop` | Stop background GPU worker |
-| `GET` | `/api/models` | Registered ASR/aligner models and discovered local GGUF files |
+| `GET` | `/api/models` | Registered ASR, aligner, TTS, and local GGUF models |
 | `GET` | `/api/dashboard` | Combined stats, hardware snapshot, model state, and worker status |
+| `GET` | `/api/mobile/version` | Latest Android release version, build number, size, SHA-256, and changelog |
+| `GET` | `/api/mobile/apk` | Download the latest Android release APK for in-app OTA install |
 | `WS` | `/ws/events` | Real-time telemetry and hardsub render progress stream |
 
 ### Jobs and media
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `POST` | `/api/jobs/upload` | Upload one or more local video files and queue jobs |
+| `POST` | `/api/jobs/upload` | Upload local video files (multipart `files` + `config_json`) |
 | `POST` | `/api/jobs/probe-url` | Fetch Bilibili metadata via `yt-dlp` without downloading |
-| `POST` | `/api/jobs/from-url` | Queue a Bilibili URL download and translation job |
-| `GET` | `/api/jobs` | List all jobs ordered by creation time |
-| `GET` | `/api/jobs/{job_id}` | Fetch single job metadata and stage list |
-| `POST` | `/api/jobs/{job_id}/cancel` | Cancel running or queued job and release GPU processes |
+| `POST` | `/api/jobs/from-url` | Queue a Bilibili URL job |
+| `POST` | `/api/jobs/from-urls-batch` | Queue multiple Bilibili URLs hands-free |
+| `GET` | `/api/jobs` | List jobs ordered by creation time |
+| `GET` | `/api/jobs/{job_id}` | Fetch single job metadata, config, and stage list |
+| `POST` | `/api/jobs/{job_id}/cancel` | Cancel job and terminate active GPU/FFmpeg child processes |
 | `POST` | `/api/jobs/{job_id}/retry` | Retry a failed, cancelled, or completed job |
 | `DELETE` | `/api/jobs/{job_id}` | Delete job record and local artifacts |
 | `GET` | `/api/jobs/{job_id}/logs` | Fetch job log entries |
-| `GET` | `/api/jobs/{job_id}/media` | Stream browser-compatible preview video (Range supported) |
+| `GET` | `/api/jobs/{job_id}/thumbnail` | Generate and cache a 320 px JPEG thumbnail |
+| `GET` | `/api/jobs/{job_id}/media` | Stream H.264 preview video (HTTP Range supported) |
 | `GET` | `/api/jobs/{job_id}/audio` | Stream extracted 16 kHz WAV audio |
-| `GET` | `/api/jobs/{job_id}/output-video` | Stream or download burned hardsub `.mp4` |
+| `GET` | `/api/jobs/{job_id}/output-video` | Stream or download final rendered `.mp4` |
 
-### Subtitles, review, and glossary
+### Subtitles, review, diarization, cast, and dubbing
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/jobs/{job_id}/transcript` | Fetch immutable raw ASR output and working subtitles |
-| `GET` | `/api/jobs/{job_id}/segments` | Fetch editable HITL segments and video dimensions |
-| `PUT` | `/api/jobs/{job_id}/subtitles` | Save edited segments and regenerate subtitle files |
-| `POST` | `/api/jobs/{job_id}/segments/smooth-timing` | Apply reading-pace timing smoothing to all segments |
-| `POST` | `/api/jobs/{job_id}/segments/{seq_index}/audio-feedback` | Record `clean_audio` or `bgm_leak` feedback for Laya Learner |
-| `GET` | `/api/jobs/{job_id}/subtitles/raw` | Export current working track as raw `.srt` text |
-| `PUT` | `/api/jobs/{job_id}/subtitles/raw` | Strictly parse and sync edited raw `.srt` text back to SQLite |
-| `POST` | `/api/jobs/{job_id}/export-subtitles` | Regenerate `.srt`, `.vtt`, `.ass`, and `.txt` export files |
-| `POST` | `/api/jobs/{job_id}/approve` | Approve review and trigger hardsub rendering (or subtitle-only completion) |
-| `GET` | `/api/jobs/{job_id}/export/{fmt}` | Download exported subtitle (`srt_id`, `srt_zh`, `srt_bilingual`, `vtt_id`, `ass_final`) |
-| `GET` | `/api/glossary` | List global glossary entries |
-| `POST` | `/api/glossary` | Add glossary entry (`source_zh`, `target_id`, `category`, `notes`, `job_id`) |
-| `PUT` | `/api/glossary/{entry_id}` | Update an existing glossary entry |
-| `DELETE` | `/api/glossary/{entry_id}` | Delete a glossary entry |
+| `GET` | `/api/jobs/{job_id}/transcript` | Fetch raw ASR output and working subtitles |
+| `GET` | `/api/jobs/{job_id}/segments` | Fetch editable subtitle segments and video dimensions |
+| `PATCH` | `/api/jobs/{job_id}/segments` | Update individual subtitle segments |
+| `PUT` | `/api/jobs/{job_id}/subtitles` | Save full segment list and regenerate subtitle files |
+| `POST` | `/api/jobs/{job_id}/segments/smooth-timing` | Apply reading-pace timing smoothing |
+| `POST` | `/api/jobs/{job_id}/segments/{seq_index}/audio-feedback` | Record `clean_audio` or `bgm_leak` feedback for Laya |
+| `GET` | `/api/jobs/{job_id}/subtitles/raw` | Export working track as raw `.srt` text |
+| `PUT` | `/api/jobs/{job_id}/subtitles/raw` | Parse and save edited raw `.srt` back to SQLite |
+| `POST` | `/api/jobs/{job_id}/approve` | Approve review (or re-render completed job) with updated subtitle, VSR, and dubbing settings |
+| `GET` | `/api/jobs/{job_id}/export/{fmt}` | Download exported asset (`srt_id`, `srt_zh`, `srt_bilingual`, `vtt_id`, `ass_final`, `hardsub_mp4`, `dubbing_mix`) |
+| `GET` | `/api/jobs/{job_id}/diarization` | Fetch episode speakers, turns, and registered Cast characters |
+| `POST` | `/api/jobs/{job_id}/speakers/assign` | Bind an episode speaker to an existing or newly created character |
+| `POST` | `/api/jobs/{job_id}/dubbing/remix` | Remix dubbed dialogue and BGM/SFX gain and ducking live |
+| `GET` | `/api/characters` | List saved Cast characters and reference counts |
+| `POST` | `/api/characters` | Create a Cast character |
+| `PATCH` | `/api/characters/{character_id}` | Update character name, speaking style, and notes |
+| `DELETE` | `/api/characters/{character_id}` | Delete character and its voice reference files |
+| `GET` | `/api/glossary` | List glossary entries (`POST`, `PUT`, `DELETE` supported) |
+| `GET` | `/api/publish/accounts` | List configured publishing accounts |
+| `POST` | `/api/jobs/{job_id}/publish` | Publish finished video to selected accounts |

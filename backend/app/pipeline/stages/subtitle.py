@@ -129,12 +129,25 @@ def _escape_ass_text(text: str) -> str:
     )
 
 
+_RAW_SPEAKER_ID_RE = re.compile(r"^(?:speaker[_\-\s]*\d+|spk[_\-\s]*\d+)$", re.IGNORECASE)
+
+
+def _format_speaker_prefix(speaker: Any, *, include_speaker: bool) -> str:
+    """Format a human-readable speaker tag; never burn raw machine IDs like '[speaker_0]'."""
+    if not include_speaker or not speaker:
+        return ""
+    s = str(speaker).strip()
+    if not s or _RAW_SPEAKER_ID_RE.match(s):
+        return ""
+    return f"[{s}] "
+
+
 def render_ass(
     segments: list[dict[str, Any]],
     *,
     mode: str = "id",
     max_chars_per_line: int = 42,
-    include_speaker: bool = True,
+    include_speaker: bool = False,
     play_res_x: int = 1920,
     play_res_y: int = 1080,
     style: dict[str, Any] | None = None,
@@ -206,7 +219,7 @@ def render_ass(
             e_ms = s_ms + 80
         start_ts = format_ass_timestamp(s_ms)
         end_ts = format_ass_timestamp(e_ms)
-        spk = f"[{seg['speaker']}] " if include_speaker and seg.get("speaker") else ""
+        spk = _format_speaker_prefix(seg.get("speaker"), include_speaker=include_speaker)
 
         id_raw = (seg.get("id_text") if "id_text" in seg else seg.get("text_translated")) or ""
         zh_raw = (seg.get("zh_text") if "zh_text" in seg else seg.get("text_zh")) or ""
@@ -261,6 +274,60 @@ def wrap_subtitle_lines(text: str, *, max_chars_per_line: int = 42, max_lines: i
     return clean[:max_chars_per_line] + "\n" + clean[max_chars_per_line:]
 
 
+def _distribute_zh_across_chunks(text_zh: str, grouped: list[str]) -> list[str]:
+    """
+    Proportionally distribute Chinese source sentences/clauses across N split subtitle cues
+    so secondary split cues never end up with an empty `text_zh`.
+    """
+    n = len(grouped)
+    if n <= 1 or not text_zh:
+        return [text_zh] + [""] * max(0, n - 1)
+
+    zh_parts = [p.strip() for p in _SENTENCE_BREAK_RE.split(text_zh) if p.strip()]
+    if len(zh_parts) < n:
+        zh_parts = [p.strip() for p in _CLAUSE_BREAK_RE.split(text_zh) if p.strip()]
+
+    if len(zh_parts) == n:
+        return zh_parts
+
+    total_en = max(1, sum(len(g) for g in grouped))
+    en_cum = []
+    running = 0
+    for g in grouped:
+        running += len(g)
+        en_cum.append(running / total_en)
+
+    if len(zh_parts) > n:
+        total_zh = max(1, sum(len(p) for p in zh_parts))
+        buckets: list[list[str]] = [[] for _ in range(n)]
+        zh_running = 0
+        bucket_idx = 0
+        for p_idx, part in enumerate(zh_parts):
+            remaining_parts = len(zh_parts) - p_idx
+            remaining_buckets = n - bucket_idx
+            # Ensure every remaining bucket gets at least one Chinese part
+            if buckets[bucket_idx] and bucket_idx < n - 1:
+                if remaining_parts <= remaining_buckets - 1:
+                    bucket_idx += 1
+                else:
+                    mid_frac = (zh_running + len(part) * 0.5) / total_zh
+                    if mid_frac > en_cum[bucket_idx]:
+                        bucket_idx += 1
+            buckets[bucket_idx].append(part)
+            zh_running += len(part)
+        return ["".join(b) for b in buckets]
+
+    # Fewer Chinese clauses than English chunks: slice proportionally by characters
+    total_zh = len(text_zh)
+    slices: list[str] = []
+    prev = 0
+    for i in range(n):
+        end = total_zh if i == n - 1 else min(total_zh, max(prev, int(round(total_zh * en_cum[i]))))
+        slices.append(text_zh[prev:end].strip())
+        prev = end
+    return slices
+
+
 def split_segment_naturally(
     seg: dict[str, Any],
     *,
@@ -297,7 +364,7 @@ def split_segment_naturally(
     if len(grouped) <= 1:
         return [seg]
 
-    zh_parts = [p.strip() for p in _SENTENCE_BREAK_RE.split(text_zh) if p.strip()]
+    zh_slices = _distribute_zh_across_chunks(text_zh, grouped)
     total_chars = max(1, sum(len(g) for g in grouped))
     start_ms = int(seg["start_ms"])
     cursor = start_ms
@@ -306,7 +373,7 @@ def split_segment_naturally(
     for i, chunk_text in enumerate(grouped):
         frac = len(chunk_text) / total_chars
         chunk_end = int(seg["end_ms"]) if i == len(grouped) - 1 else min(int(seg["end_ms"]), cursor + max(600, int(round(dur * frac))))
-        zh_slice = zh_parts[i] if len(zh_parts) == len(grouped) else (text_zh if i == 0 else "")
+        zh_slice = zh_slices[i] if i < len(zh_slices) else ""
         out.append(
             {
                 **seg,
@@ -439,7 +506,12 @@ def build_working_subtitles(
                 "start_ms": s_ms,
                 "end_ms": e_ms,
                 "speaker": seg.get("speaker"),
+                "character_id": seg.get("character_id"),
+                "speaker_confidence": seg.get("speaker_confidence"),
+                "is_overlap": bool(seg.get("is_overlap", False)),
                 "emotion": seg.get("emotion"),
+                "emotion_meta": seg.get("emotion_meta") or {},
+                "dub_audio_path": seg.get("dub_audio_path"),
                 "text_zh": (seg.get("text_zh") or "").strip(),
                 "text_translated": (seg.get("text_translated") or "").strip(),
                 "uncertain": bool(seg.get("uncertain", False)),
@@ -455,7 +527,7 @@ def render_srt(
     *,
     field: str = "text_translated",
     max_chars_per_line: int = 42,
-    include_speaker: bool = True,
+    include_speaker: bool = False,
     bilingual: bool = False,
 ) -> str:
     blocks: list[str] = []
@@ -464,7 +536,7 @@ def render_srt(
         primary = (seg.get(field) or seg.get("text_zh") or "").strip()
         if not primary:
             continue
-        spk = f"[{seg['speaker']}] " if include_speaker and seg.get("speaker") else ""
+        spk = _format_speaker_prefix(seg.get("speaker"), include_speaker=include_speaker)
         body = wrap_subtitle_lines(f"{spk}{primary}", max_chars_per_line=max_chars_per_line)
         if bilingual and seg.get("text_zh") and field != "text_zh":
             body = f"{body}\n{seg['text_zh'].strip()}"
@@ -531,7 +603,12 @@ class SubtitleGenerationStage(PipelineStage):
             raw = read_json(ctx.paths.translation_raw_file)
             input_segments = raw.get("segments", [])
         else:
-            src_file = ctx.paths.aligned_file if ctx.paths.aligned_file.exists() else ctx.paths.asr_raw_file
+            if ctx.paths.aligned_file.exists():
+                src_file = ctx.paths.aligned_file
+            elif bool(ctx.config.get("enable_diarization", False)) and ctx.paths.asr_diarized_file.exists():
+                src_file = ctx.paths.asr_diarized_file
+            else:
+                src_file = ctx.paths.asr_raw_file
             raw = read_json(src_file)
             input_segments = [
                 {
@@ -539,7 +616,11 @@ class SubtitleGenerationStage(PipelineStage):
                     "start_ms": s["start_ms"],
                     "end_ms": s["end_ms"],
                     "speaker": s.get("speaker"),
+                    "character_id": s.get("character_id"),
+                    "speaker_confidence": s.get("speaker_confidence"),
+                    "is_overlap": bool(s.get("is_overlap", False)),
                     "emotion": s.get("emotion"),
+                    "emotion_meta": s.get("emotion_meta") or {},
                     "text_zh": s["text"],
                     "text_translated": "",
                     "uncertain": s.get("uncertain", False),
@@ -579,6 +660,11 @@ class SubtitleGenerationStage(PipelineStage):
                     "judge_reason": s.get("uncertainty_reason") or s.get("selected_source"),
                     "acoustic": s.get("acoustic"),
                     "laya_decision": s.get("laya_decision"),
+                    "singing_warning": bool(s.get("singing_warning", False)),
+                    "p_singing": s.get("p_singing"),
+                    "p_speech": s.get("p_speech"),
+                    "singing_ratio": s.get("singing_ratio"),
+                    "singing_text_tiebreaker": s.get("singing_text_tiebreaker"),
                 }
 
         db_segments = [
@@ -588,7 +674,12 @@ class SubtitleGenerationStage(PipelineStage):
                 "zh_text": seg["text_zh"],
                 "id_text": seg["text_translated"],
                 "speaker": seg.get("speaker"),
+                "character_id": seg.get("character_id"),
+                "speaker_confidence": seg.get("speaker_confidence"),
+                "is_overlap": bool(seg.get("is_overlap", False)),
                 "emotion": seg.get("emotion"),
+                "emotion_meta": seg.get("emotion_meta") or {},
+                "dub_audio_path": seg.get("dub_audio_path"),
                 "is_uncertain": bool(seg.get("uncertain", False)),
                 "bleed_suspected": bool(seg.get("bleed_suspected", bleed_by_text.get(seg["text_zh"], False))),
                 "edited": False,

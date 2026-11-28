@@ -21,6 +21,7 @@ from app.pipeline.stages.asr import ASRStage
 from app.pipeline.stages.audio_extraction import AudioExtractionStage, AudioPreprocessingStage
 from app.pipeline.stages.diarization import DiarizationStage
 from app.pipeline.stages.download import DownloadStage
+from app.pipeline.stages.dubbing import DubbingStage
 from app.pipeline.stages.hardsub import HardsubRenderStage
 from app.pipeline.stages.source_separation import SourceSeparationStage
 from app.pipeline.stages.subtitle import ExportStage, SubtitleGenerationStage
@@ -43,12 +44,13 @@ def default_pipeline_stages() -> list[PipelineStage]:
         TranslationStage(),
         SubtitleGenerationStage(),
         ExportStage(),
+        DubbingStage(),
         HardsubRenderStage(),
     ]
 
 
 GPU_ISOLATED_STAGES: frozenset[str] = frozenset(
-    {"source_separation", "asr", "diarization", "alignment", "translation"}
+    {"source_separation", "asr", "diarization", "alignment", "translation", "dubbing"}
 )
 
 
@@ -283,6 +285,42 @@ class PipelineOrchestrator:
                 completed=True,
             )
             write_log("orchestrator", "INFO", "Pipeline completed successfully.")
+
+            # Optional auto-publish hook when accounts are selected in job config
+            auto_ids = ctx.config.get("auto_publish_account_ids")
+            if isinstance(auto_ids, list) and auto_ids:
+                try:
+                    from app.adapters.publishers.service import start_publish_job_async
+
+                    fresh_meta = (self.db.get_job(job_id) or job).get("metadata") or {}
+                    default_title = str(fresh_meta.get("translated_title") or "").strip() or Path(job["filename"]).stem
+                    raw_caption = str(ctx.config.get("auto_publish_caption") or "").strip()
+                    caption_suffix = str(ctx.config.get("auto_publish_caption_suffix") or "").strip()
+                    if raw_caption:
+                        clean_caption = raw_caption.replace("{title}", default_title) if "{title}" in raw_caption else raw_caption
+                    elif caption_suffix:
+                        clean_caption = f"{default_title}\n\n{caption_suffix}"
+                    else:
+                        clean_caption = default_title
+                    fb_fmt = str(ctx.config.get("auto_publish_fb_format") or "auto")
+                    start_publish_job_async(
+                        settings=self.settings,
+                        db=self.db,
+                        job_id=job_id,
+                        account_ids=[str(x) for x in auto_ids],
+                        caption=clean_caption,
+                        title=default_title,
+                        fb_format=fb_fmt,
+                        auto_split=bool(ctx.config.get("auto_publish_auto_split", True)),
+                        reel_vertical_pad=bool(ctx.config.get("auto_publish_reel_vertical_pad", True)),
+                    )
+                    write_log(
+                        "publish",
+                        "INFO",
+                        f"Auto-publish triggered for {len(auto_ids)} connected account(s).",
+                    )
+                except Exception as pub_exc:
+                    write_log("publish", "ERROR", f"Auto-publish could not start: {pub_exc}")
 
         except JobCancelledError as exc:
             write_log("orchestrator", "WARNING", str(exc))

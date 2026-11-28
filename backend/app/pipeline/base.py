@@ -31,6 +31,7 @@ class JobPaths:
         self.input_dir = self.root / "input"
         self.audio_dir = self.root / "audio"
         self.chunks_dir = self.root / "audio" / "chunks"
+        self.dubbing_dir = self.root / "audio" / "dubbing"
         self.stages_dir = self.root / "stages"
         self.exports_dir = self.root / "exports"
         self.logs_dir = self.root / "logs"
@@ -40,6 +41,7 @@ class JobPaths:
             self.input_dir,
             self.audio_dir,
             self.chunks_dir,
+            self.dubbing_dir,
             self.stages_dir,
             self.exports_dir,
             self.logs_dir,
@@ -105,6 +107,54 @@ class JobPaths:
     @property
     def subtitles_working_file(self) -> Path:
         return self.stages_dir / "subtitles_working.json"
+
+    @property
+    def tiger_stems_dir(self) -> Path:
+        return self.audio_dir / "stems" / "tiger"
+
+    @property
+    def tiger_dialogue_44k(self) -> Path:
+        return self.tiger_stems_dir / "dialogue_separated.wav"
+
+    @property
+    def tiger_music_44k(self) -> Path:
+        return self.tiger_stems_dir / "tiger_music.wav"
+
+    @property
+    def tiger_sfx_44k(self) -> Path:
+        return self.tiger_stems_dir / "tiger_sfx.wav"
+
+    @property
+    def roformer_stems_dir(self) -> Path:
+        return self.audio_dir / "stems" / "roformer"
+
+    @property
+    def roformer_instrumental_44k(self) -> Path:
+        return self.roformer_stems_dir / "roformer_instrumental.wav"
+
+    @property
+    def roformer_vocals_44k(self) -> Path:
+        return self.roformer_stems_dir / "roformer_vocals.wav"
+
+    @property
+    def asr_diarized_file(self) -> Path:
+        return self.stages_dir / "asr_diarized.json"
+
+    @property
+    def emotion_file(self) -> Path:
+        return self.stages_dir / "emotion_analysis.json"
+
+    @property
+    def dubbed_dialogue_wav(self) -> Path:
+        return self.dubbing_dir / "dubbed_dialogue.wav"
+
+    @property
+    def dubbed_audio_wav(self) -> Path:
+        return self.exports_dir / "dubbed_mix.wav"
+
+    @property
+    def dubbing_manifest_file(self) -> Path:
+        return self.stages_dir / "dubbing_manifest.json"
 
     def find_input_video(self) -> Path | None:
         if not self.input_dir.exists():

@@ -100,6 +100,221 @@ def resolve_style_guide(style: str, target_lang: str) -> str:
     return lang_map.get(style, lang_map["natural_drama"])
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_BRACKET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\([^()]*\)"),
+    re.compile(r"\[[^\[\]]*\]"),
+    re.compile(r"（[^（）]*）"),
+    re.compile(r"【[^【】]*】"),
+)
+_NOTE_PREFIX_RE = re.compile(r"(?:^|(?<=[\s.!?,;:\-—]))(?:TL|TLN|Note)\s*:[^\n]*", re.IGNORECASE)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def clean_tts_text(text: str) -> str:
+    """
+    Strip bracketed stage directions and translator notes (`(...)`, `[...]`, `（...）`,
+    `【...】`, `TL:...`, `Note:...`) and collapse whitespace for clean speakable dubbing text
+    without corrupting normal dialogue.
+    """
+    if not text:
+        return ""
+    cleaned = str(text)
+    for _ in range(3):
+        prev = cleaned
+        for pat in _BRACKET_PATTERNS:
+            cleaned = pat.sub(" ", cleaned)
+        if cleaned == prev:
+            break
+    cleaned = _NOTE_PREFIX_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _format_glossary_text(glossary: list[dict[str, Any]] | None) -> str:
+    if not glossary:
+        return ""
+    lines = ["Glossary (MUST follow consistently):"]
+    for g in glossary:
+        note = f" ({g['notes']})" if g.get("notes") else ""
+        lines.append(f"- {g['source_zh']} => {g['target_id']} [{g.get('category', 'term')}]{note}")
+    return "\n".join(lines) + "\n\n"
+
+
+def _format_context_text(
+    prev_context: list[dict[str, Any]] | None,
+    next_context: list[dict[str, Any]] | None,
+) -> str:
+    parts: list[str] = []
+    if prev_context:
+        lines = ["Previous dialogue (already translated — context only, do NOT re-output):"]
+        for c in prev_context:
+            spk = f"[{c['speaker']}] " if c.get("speaker") else ""
+            lines.append(f"  {spk}{c.get('text_zh', c.get('text', ''))} => {c.get('text_translated', c.get('translation', ''))}")
+        parts.append("\n".join(lines))
+    if next_context:
+        lines = ["Upcoming dialogue (lookahead — context only, do NOT output yet):"]
+        for c in next_context:
+            spk = f"[{c['speaker']}] " if c.get("speaker") else ""
+            lines.append(f"  {spk}{c.get('text', '')}")
+        parts.append("\n".join(lines))
+    return ("\n\n".join(parts) + "\n\n") if parts else ""
+
+
+def build_translation_prompt(
+    items: list[dict[str, Any]],
+    *,
+    source_lang: str = "zh",
+    target_lang: str = "id",
+    style: str = "natural_drama",
+    glossary: list[dict[str, Any]] | None = None,
+    prev_context: list[dict[str, Any]] | None = None,
+    next_context: list[dict[str, Any]] | None = None,
+    video_title: str | None = None,
+    dubbing_mode: bool = False,
+) -> tuple[str, str]:
+    """
+    Build `(system_prompt, user_prompt)` for batch translation.
+    When `dubbing_mode=False`, preserves the exact legacy subtitle prompt & format 100% identically.
+    When `dubbing_mode=True`, injects spoken-dialogue dubbing rules and per-segment performance/timing metadata.
+    """
+    src_name = LANGUAGE_NAMES.get(source_lang.lower(), source_lang)
+    tgt_name = LANGUAGE_NAMES.get(target_lang.lower(), target_lang)
+    style_text = resolve_style_guide(style, target_lang)
+    glossary_block = _format_glossary_text(glossary)
+    context_block = _format_context_text(prev_context, next_context)
+
+    if not dubbing_mode:
+        system_prompt = (
+            f"You are an expert subtitle translator specializing in {src_name} to {tgt_name} "
+            f"video and drama localization.\n"
+            f"{style_text}\n"
+            "Rules:\n"
+            "1. Speaker Perspective & Consistency: Track who is speaking to whom across turns using `speaker`, "
+            "prior context, and the glossary. Keep character names, relationships, and honorifics 100% consistent. "
+            "First-person self-references (为师, 本座, 本尊, 在下, 属下, 末将, 臣, 本王, 本宫, 朕, 人家) ALWAYS refer to "
+            "the speaker themselves, NEVER the listener (e.g., 饶了为师吧 -> 'Have mercy on your master!', "
+            "帮帮为师 -> 'Help your master out', NOT 'Spare me, master'). When speaking face-to-face using a title "
+            "(e.g., 清宵大人可否帮忙？), use 2nd person ('you'), not 3rd person ('she/he'). Never flip 我 vs 你.\n"
+            "2. Preserve every segment ID one-to-one; NEVER merge, drop, or reorder segments.\n"
+            "3. Keep lines concise and subtitle-ready.\n"
+            "4. ASR Arbitration, Homophone Repair & BGM Filter: Input text comes from Mandarin ASR and may contain "
+            "phonetic mishearings. Use the Video Title, Glossary, and surrounding scene to silently repair obvious "
+            "homophones instead of translating literal nonsense (e.g., 好图啊 in a master-disciple scene = 好徒儿, "
+            "这身如何 after gifting clothes = 'this outfit' not 'this body', misheard character names matching the title). "
+            "If a segment has `bleed_suspected: true` or multiple ASR `candidates` (`orig`, `tiger`, `roformer`, `secondary`), "
+            "compare them using surrounding context and glossary to reconstruct the true spoken Mandarin dialogue "
+            "(prefer cleaner `roformer`/`tiger` when `orig` has noise). NEVER drop normal spoken character dialogue! "
+            "Return `\"\"` ONLY when the text is unmistakably a pure background song lyric fragment or gibberish noise "
+            "with zero spoken character dialogue.\n"
+            "5. Output ONLY a valid JSON array: "
+            '[{"id": <int>, "translation": "<translated string>"}]. No commentary or thinking tags.'
+        )
+    else:
+        system_prompt = (
+            f"You are an expert drama voice-dubbing dialogue translator specializing in {src_name} to {tgt_name} "
+            f"spoken localization.\n"
+            f"{style_text}\n"
+            "Rules:\n"
+            "1. Spoken Dubbing Dialogue: Produce natural, speakable spoken dialogue that sounds authentic when performed "
+            "aloud by voice actors (avoid stiff written subtitle prose). Preserve core meaning, humor, idioms, and "
+            "emotional intent. Use each segment's `character_name`, `speaking_style`, `emotion`, `intensity`, and `delivery` "
+            "to match the character's voice.\n"
+            "2. Clean Speakable Output Only: NEVER include stage directions, sound effects, parentheses/brackets "
+            "(`(...)`, `[...]`, `（...）`, `【...】`), or translator notes (`TL:`, `Note:`) inside `translation`.\n"
+            "3. Duration & Pacing Awareness: Aim to fit each line comfortably near its `duration_sec` speaking window "
+            "(roughly 13-15 characters per second for Indonesian), while NEVER sacrificing semantic accuracy, pronouns, "
+            "or key meaning just to shrink length.\n"
+            "4. Speaker Perspective & Consistency: Track who is speaking to whom across turns using `speaker`, "
+            "`character_name`, prior context, and the glossary. Keep character names, relationships, and honorifics 100% consistent. "
+            "First-person self-references (为师, 本座, 本尊, 在下, 属下, 末将, 臣, 本王, 本宫, 朕, 人家) ALWAYS refer to "
+            "the speaker themselves, NEVER the listener. Never flip 我 vs 你.\n"
+            "5. Preserve every segment ID one-to-one; NEVER merge, drop, or reorder segments.\n"
+            "6. ASR Arbitration, Homophone Repair & BGM Filter: Silently repair obvious Mandarin ASR homophones using "
+            "Video Title, Glossary, and context. If `bleed_suspected: true` or multiple `candidates` are provided, "
+            "reconstruct the true spoken dialogue; return `\"\"` ONLY when unmistakably pure background song lyrics or noise.\n"
+            "7. Output ONLY a valid JSON array: "
+            '[{"id": <int>, "translation": "<translated string>"}]. No commentary or thinking tags.'
+        )
+
+    payload_items: list[dict[str, Any]] = []
+    for it in items:
+        bleed = bool(it.get("bleed_suspected", False))
+        raw_cands = it.get("candidates") or {}
+        cand_map = {
+            k: v
+            for k, v in {
+                "orig": raw_cands.get("original") or raw_cands.get("orig"),
+                "tiger": raw_cands.get("tiger") or raw_cands.get("separated"),
+                "roformer": raw_cands.get("roformer"),
+                "secondary": raw_cands.get("secondary"),
+            }.items()
+            if v
+        }
+        distinct_vals = {str(v).strip() for v in cand_map.values() if str(v).strip()}
+        if not dubbing_mode:
+            entry: dict[str, Any] = {
+                "id": it["index"],
+                "speaker": it.get("speaker") or None,
+                "emotion": it.get("emotion") or None,
+                "zh": it["text"],
+            }
+        else:
+            speaker_val = it.get("speaker") or it.get("speaker_id") or None
+            entry = {
+                "id": it["index"],
+                "speaker": speaker_val,
+            }
+            if it.get("speaker_id"):
+                entry["speaker_id"] = it["speaker_id"]
+            if it.get("character_name"):
+                entry["character_name"] = it["character_name"]
+            if it.get("speaking_style"):
+                entry["speaking_style"] = it["speaking_style"]
+            entry["emotion"] = it.get("emotion") or None
+            if it.get("intensity") is not None:
+                entry["intensity"] = it["intensity"]
+            if it.get("delivery"):
+                entry["delivery"] = it["delivery"]
+            if it.get("start_ms") is not None:
+                entry["start_ms"] = int(it["start_ms"])
+            if it.get("end_ms") is not None:
+                entry["end_ms"] = int(it["end_ms"])
+            if it.get("duration_sec") is not None:
+                entry["duration_sec"] = round(float(it["duration_sec"]), 3)
+            elif it.get("start_ms") is not None and it.get("end_ms") is not None:
+                entry["duration_sec"] = round(max(0, int(it["end_ms"]) - int(it["start_ms"])) / 1000.0, 3)
+            entry["zh"] = it["text"]
+
+        if bleed:
+            entry["bleed_suspected"] = True
+        if cand_map and (bleed or len(distinct_vals) > 1):
+            entry["candidates"] = cand_map
+        payload_items.append(entry)
+
+    title_block = (
+        f"Video Title / Franchise Context: {video_title.strip()}\n"
+        "(Use this title to identify the show/game universe and silently fix obvious Mandarin ASR homophones "
+        "for character names, nicknames, and lore terms.)\n\n"
+        if video_title and video_title.strip()
+        else ""
+    )
+
+    task_line = (
+        f"Translate these segments into natural spoken {tgt_name} dubbing dialogue from {source_lang} to {target_lang}:\n"
+        if dubbing_mode
+        else f"Translate these segments from {source_lang} to {target_lang}:\n"
+    )
+
+    user_prompt = (
+        f"{title_block}"
+        f"{glossary_block}"
+        f"{context_block}"
+        f"{task_line}"
+        f"{json.dumps(payload_items, ensure_ascii=False, indent=2)}\n\n"
+        "Return ONLY the JSON array."
+    )
+    return system_prompt, user_prompt
 
 
 def discover_gguf_models(gguf_dir: Path) -> list[dict[str, Any]]:
@@ -264,6 +479,25 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
 
         import psutil
 
+        # Single-instance GPU/RAM guard: terminate any orphaned Pipe llama-server.exe processes
+        # left behind by an unclean worker stop so two 13 GB instances can never coexist!
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                cmdline = " ".join(proc.info.get("cmdline") or [])
+                if "llama-server" in name and "--host 127.0.0.1" in cmdline:
+                    logger.warning(
+                        "Terminating orphaned llama-server process (pid=%s) before starting fresh instance.",
+                        proc.info["pid"],
+                    )
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                continue
+
         port = self._pick_free_port()
         n_gpu_layers = int(cfg.get("n_gpu_layers", -1)) if device.startswith("cuda") else 0
         n_cpu_moe = int(cfg.get("n_cpu_moe", self.default_n_cpu_moe))
@@ -271,6 +505,15 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
         ctv = str(cfg.get("cache_type_v", self.default_cache_type_v))
         # Physical core count avoids SMT contention on hybrid CPU-offloaded MoE experts
         cpu_threads = max(2, int(cfg.get("threads", psutil.cpu_count(logical=False) or 6)))
+
+        is_hy_mt = "hy-mt" in model_path.name.lower()
+        is_bonsai = "bonsai" in model_path.name.lower()
+        self._is_hy_mt = is_hy_mt
+        self._is_bonsai = is_bonsai
+        n_parallel = max(1, min(8, int(cfg.get("n_parallel", 8 if is_hy_mt else 1))))
+        self.n_parallel = n_parallel
+        per_slot_ctx = min(self._n_ctx, 2048) if is_hy_mt else self._n_ctx
+        total_ctx = per_slot_ctx * n_parallel
 
         cmd = [
             str(server_bin),
@@ -281,7 +524,7 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
             "--port",
             str(port),
             "-c",
-            str(self._n_ctx),
+            str(total_ctx),
             "-t",
             str(cpu_threads),
             "-ngl",
@@ -293,17 +536,28 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
             "-ctv",
             ctv,
             "-np",
-            "1",
+            str(n_parallel),
             "-b",
             "2048",
             "-ub",
-            "64",
+            "256" if is_hy_mt else "64",
             "--jinja",
-            "--reasoning-budget",
-            str(int(cfg.get("reasoning_budget", 768))),
         ]
+        if not is_hy_mt:
+            cmd.extend(["--reasoning-budget", str(int(cfg.get("reasoning_budget", 256 if is_bonsai else 768)))])
         if n_cpu_moe > 0:
             cmd.extend(["-ncmoe", str(n_cpu_moe)])
+        if "-mtp" in model_path.name.lower() and bool(cfg.get("enable_mtp", True)):
+            cmd.extend([
+                "--spec-type",
+                "draft-mtp",
+                "--spec-draft-n-min",
+                "0",
+                "--spec-draft-n-max",
+                str(int(cfg.get("mtp_draft_max", 3))),
+                "--spec-draft-p-min",
+                "0",
+            ])
 
         logger.info(
             "Starting managed llama-server on port %d (%s, ctx=%d, threads=%d, ncmoe=%d, kv=%s/%s)",
@@ -439,86 +693,36 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
         prev_context: list[dict[str, Any]] | None = None,
         next_context: list[dict[str, Any]] | None = None,
         video_title: str | None = None,
+        dubbing_mode: bool = False,
     ) -> list[dict[str, Any]]:
         if not self._is_loaded:
             raise RuntimeError("GGUFTranslatorAdapter is not loaded.")
         if not items:
             return []
 
-        src_name = LANGUAGE_NAMES.get(source_lang.lower(), source_lang)
-        tgt_name = LANGUAGE_NAMES.get(target_lang.lower(), target_lang)
+        if getattr(self, "_is_hy_mt", False):
+            return self._translate_batch_hymt(
+                items,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                style=style,
+                glossary=glossary,
+                prev_context=prev_context,
+                dubbing_mode=dubbing_mode,
+            )
+
         style_text = resolve_style_guide(style, target_lang)
         glossary_block = self._format_glossary(glossary)
-        context_block = self._format_context(prev_context, next_context)
-
-        system_prompt = (
-            f"You are an expert subtitle translator specializing in {src_name} to {tgt_name} "
-            f"video and drama localization.\n"
-            f"{style_text}\n"
-            "Rules:\n"
-            "1. Speaker Perspective & Consistency: Track who is speaking to whom across turns using `speaker`, "
-            "prior context, and the glossary. Keep character names, relationships, and honorifics 100% consistent. "
-            "First-person self-references (为师, 本座, 本尊, 在下, 属下, 末将, 臣, 本王, 本宫, 朕, 人家) ALWAYS refer to "
-            "the speaker themselves, NEVER the listener (e.g., 饶了为师吧 -> 'Have mercy on your master!', "
-            "帮帮为师 -> 'Help your master out', NOT 'Spare me, master'). When speaking face-to-face using a title "
-            "(e.g., 清宵大人可否帮忙？), use 2nd person ('you'), not 3rd person ('she/he'). Never flip 我 vs 你.\n"
-            "2. Preserve every segment ID one-to-one; NEVER merge, drop, or reorder segments.\n"
-            "3. Keep lines concise and subtitle-ready.\n"
-            "4. ASR Arbitration, Homophone Repair & BGM Filter: Input text comes from Mandarin ASR and may contain "
-            "phonetic mishearings. Use the Video Title, Glossary, and surrounding scene to silently repair obvious "
-            "homophones instead of translating literal nonsense (e.g., 好图啊 in a master-disciple scene = 好徒儿, "
-            "这身如何 after gifting clothes = 'this outfit' not 'this body', misheard character names matching the title). "
-            "If a segment has `bleed_suspected: true` or multiple ASR `candidates` (`orig`, `tiger`, `roformer`, `secondary`), "
-            "compare them using surrounding context and glossary to reconstruct the true spoken Mandarin dialogue "
-            "(prefer cleaner `roformer`/`tiger` when `orig` has noise). NEVER drop normal spoken character dialogue! "
-            "Return `\"\"` ONLY when the text is unmistakably a pure background song lyric fragment or gibberish noise "
-            "with zero spoken character dialogue.\n"
-            "5. Output ONLY a valid JSON array: "
-            '[{"id": <int>, "translation": "<translated string>"}]. No commentary or thinking tags.'
-        )
-
-        payload_items: list[dict[str, Any]] = []
-        for it in items:
-            bleed = bool(it.get("bleed_suspected", False))
-            raw_cands = it.get("candidates") or {}
-            cand_map = {
-                k: v
-                for k, v in {
-                    "orig": raw_cands.get("original") or raw_cands.get("orig"),
-                    "tiger": raw_cands.get("tiger") or raw_cands.get("separated"),
-                    "roformer": raw_cands.get("roformer"),
-                    "secondary": raw_cands.get("secondary"),
-                }.items()
-                if v
-            }
-            distinct_vals = {str(v).strip() for v in cand_map.values() if str(v).strip()}
-            entry: dict[str, Any] = {
-                "id": it["index"],
-                "speaker": it.get("speaker") or None,
-                "emotion": it.get("emotion") or None,
-                "zh": it["text"],
-            }
-            if bleed:
-                entry["bleed_suspected"] = True
-            if cand_map and (bleed or len(distinct_vals) > 1):
-                entry["candidates"] = cand_map
-            payload_items.append(entry)
-
-        title_block = (
-            f"Video Title / Franchise Context: {video_title.strip()}\n"
-            "(Use this title to identify the show/game universe and silently fix obvious Mandarin ASR homophones "
-            "for character names, nicknames, and lore terms.)\n\n"
-            if video_title and video_title.strip()
-            else ""
-        )
-
-        user_prompt = (
-            f"{title_block}"
-            f"{glossary_block}"
-            f"{context_block}"
-            f"Translate these segments from {source_lang} to {target_lang}:\n"
-            f"{json.dumps(payload_items, ensure_ascii=False, indent=2)}\n\n"
-            "Return ONLY the JSON array."
+        system_prompt, user_prompt = build_translation_prompt(
+            items,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            style=style,
+            glossary=glossary,
+            prev_context=prev_context,
+            next_context=next_context,
+            video_title=video_title,
+            dubbing_mode=dubbing_mode,
         )
 
         # Reserve full headroom for reasoning_budget (768) + JSON array output so output is never truncated
@@ -534,29 +738,200 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
                 trans = by_id[idx]
                 # Preserve intentional empty string "" from LLM arbitration on bleed_suspected BGM-only lines
                 if not trans and not bleed:
-                    trans = self._translate_single_fallback(it, style_text, glossary_block, source_lang, target_lang)
+                    trans = self._translate_single_fallback(
+                        it,
+                        style_text,
+                        glossary_block,
+                        source_lang,
+                        target_lang,
+                        dubbing_mode=dubbing_mode,
+                    )
             else:
-                trans = self._translate_single_fallback(it, style_text, glossary_block, source_lang, target_lang)
-            results.append({"index": idx, "translation": trans.strip()})
+                trans = self._translate_single_fallback(
+                    it,
+                    style_text,
+                    glossary_block,
+                    source_lang,
+                    target_lang,
+                    dubbing_mode=dubbing_mode,
+                )
+            trans_clean = clean_tts_text(trans) if dubbing_mode else trans.strip()
+            results.append({"index": idx, "translation": trans_clean})
         return results
+
+    def _translate_batch_hymt(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        source_lang: str = "zh",
+        target_lang: str = "id",
+        style: str = "natural_drama",
+        glossary: list[dict[str, Any]] | None = None,
+        prev_context: list[dict[str, Any]] | None = None,
+        dubbing_mode: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Compact numbered-line batch translator tailored for Hy-MT3 (no JSON-schema fallback thrash)."""
+        src_name = LANGUAGE_NAMES.get(source_lang.lower(), source_lang)
+        tgt_name = LANGUAGE_NAMES.get(target_lang.lower(), target_lang)
+
+        # Include only glossary entries that actually appear in this batch's Chinese text
+        batch_blob = "\n".join(str(it.get("text", "")) for it in items)
+        relevant_terms = [
+            f"{g['source_zh']}={g['target_id']}"
+            for g in (glossary or [])
+            if g.get("source_zh") and g.get("target_id") and str(g["source_zh"]) in batch_blob
+        ][:20]
+
+        sys_parts = [
+            f"Translate each numbered {src_name} dialogue line into natural spoken {tgt_name} for drama "
+            + ("voice dubbing." if dubbing_mode else "subtitles."),
+            "Keep the exact [ID] prefix on every line, one translated line per [ID], in the same order.",
+            "Output ONLY the translated [ID] lines with no commentary, no brackets/stage directions, and no quotes.",
+        ]
+        if relevant_terms:
+            sys_parts.append("Terminology: " + "; ".join(relevant_terms))
+        system_prompt = "\n".join(sys_parts)
+
+        lines: list[str] = []
+        if prev_context:
+            ctx_tail = prev_context[-2:]
+            ctx_str = " | ".join(
+                f"{c.get('text_zh', '')} -> {c.get('text_translated', '')}"
+                for c in ctx_tail
+                if c.get("text_zh") and c.get("text_translated")
+            )
+            if ctx_str:
+                lines.append(f"Context (do not output): {ctx_str}")
+        for it in items:
+            txt = str(it.get("text", "")).replace("\n", " ").strip()
+            lines.append(f"[{it['index']}] {txt}")
+        user_prompt = "\n".join(lines)
+
+        raw = self._chat(system_prompt, user_prompt, max_tokens=min(1280, max(512, len(items) * 48)))
+        by_id: dict[int, str] = {}
+        line_re = re.compile(r"^\s*\[(\d+)\]\s*(.+?)\s*$")
+        for line in raw.splitlines():
+            m = line_re.match(line)
+            if m:
+                by_id[int(m.group(1))] = m.group(2).strip()
+
+        style_text = resolve_style_guide(style, target_lang)
+        glossary_block = self._format_glossary(glossary)
+        results: list[dict[str, Any]] = []
+        for it in items:
+            idx = int(it["index"])
+            trans = by_id.get(idx, "")
+            if not trans and str(it.get("text", "")).strip():
+                trans = self._translate_single_fallback(
+                    it,
+                    style_text,
+                    glossary_block,
+                    source_lang,
+                    target_lang,
+                    dubbing_mode=dubbing_mode,
+                )
+            results.append({"index": idx, "translation": trans})
+        return results
+
+    def shorten_for_dubbing(
+        self,
+        item: dict[str, Any],
+        translation: str,
+        target_duration_sec: float,
+        *,
+        target_lang: str = "id",
+        max_chars_per_sec: float = 15.0,
+    ) -> str:
+        """
+        Run ONE controlled LLM pass to tighten phrasing gently to fit `target_duration_sec`
+        naturally while strictly preserving core meaning, character voice, and emotion.
+        Returns the tightened clean string, or the original translation if empty or the
+        meaning guard fails.
+        """
+        if not self._is_loaded:
+            raise RuntimeError("GGUFTranslatorAdapter is not loaded.")
+
+        orig_clean = clean_tts_text(translation)
+        if not orig_clean:
+            return ""
+
+        tgt_name = LANGUAGE_NAMES.get(target_lang.lower(), target_lang)
+        dur = max(0.25, float(target_duration_sec))
+        target_chars = max(8, int(round(dur * max(1.0, float(max_chars_per_sec)))))
+
+        char_label = item.get("character_name") or item.get("speaker") or "unknown"
+        speaking_style = item.get("speaking_style") or ""
+        emotion = item.get("emotion") or "neutral"
+        delivery = item.get("delivery") or ""
+        src_text = item.get("text") or item.get("text_zh") or ""
+
+        sys_prompt = (
+            f"You are an expert {tgt_name} drama dubbing dialogue editor.\n"
+            "Tighten the spoken line gently so a voice actor can speak it naturally within the target duration, "
+            "while STRICTLY preserving core meaning, character voice, pronouns/honorifics, and emotional intent.\n"
+            "Rules:\n"
+            "1. Keep it natural spoken dialogue — NEVER output robotic fragments.\n"
+            "2. NEVER sacrifice key meaning or invert negation/intent just to make it shorter.\n"
+            "3. NEVER include stage directions, brackets (`(...)`, `[...]`, `（...）`, `【...】`), "
+            "or translator notes (`TL:`, `Note:`).\n"
+            "4. Reply with ONLY the tightened spoken line (no quotes, no JSON, no explanation)."
+        )
+
+        meta_lines = [
+            f"Target duration: {dur:.2f}s (aim around <= {target_chars} characters at ~{max_chars_per_sec:.0f} chars/s)",
+            f"Character: {char_label}" + (f" | Style: {speaking_style}" if speaking_style else ""),
+            f"Emotion: {emotion}" + (f" | Delivery: {delivery}" if delivery else ""),
+        ]
+        if src_text:
+            meta_lines.append(f"Source dialogue: {src_text}")
+        meta_lines.append(f"Current {tgt_name} line ({len(orig_clean)} chars): {orig_clean}")
+        meta_lines.append("Tightened spoken line:")
+        user_prompt = "\n".join(meta_lines)
+
+        try:
+            raw = self._chat(sys_prompt, user_prompt, max_tokens=1024)
+        except Exception as exc:
+            logger.warning("Dubbing shortening pass failed (%s); keeping original translation.", exc)
+            return orig_clean
+
+        candidate = clean_tts_text(raw.strip().strip('"').strip("'").strip("“”"))
+        if not candidate:
+            return orig_clean
+        if len(candidate) > len(orig_clean):
+            return orig_clean
+        if len(orig_clean) >= 20 and len(candidate) < max(4, int(len(orig_clean) * 0.25)):
+            logger.warning(
+                "Dubbing shortening rejected by meaning-length guard (%d -> %d chars); keeping original.",
+                len(orig_clean),
+                len(candidate),
+            )
+            return orig_clean
+        if not _CJK_RE.search(orig_clean) and _CJK_RE.search(candidate):
+            logger.warning("Dubbing shortening leaked untranslated CJK characters; keeping original.")
+            return orig_clean
+        return candidate
 
     def _chat(self, system_prompt: str, user_prompt: str, *, max_tokens: int) -> str:
         try:
             if self._active_backend == "llama_server":
+                is_hy_mt = getattr(self, "_is_hy_mt", False)
+                is_bonsai = getattr(self, "_is_bonsai", False)
+                req_body: dict[str, Any] = {
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": self._temperature,
+                    "max_tokens": max_tokens,
+                    "top_p": 0.95 if is_bonsai else 1.0,
+                    "top_k": 20 if is_bonsai else 0,
+                    "min_p": 0.0 if is_bonsai else 0.02,
+                }
+                if not is_hy_mt:
+                    req_body["chat_template_kwargs"] = {"reasoning_effort": "low"}
                 resp = httpx.post(
                     f"{self._server_url}/v1/chat/completions",
-                    json={
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": self._temperature,
-                        "max_tokens": max_tokens,
-                        "top_p": 1.0,
-                        "top_k": 0,
-                        "min_p": 0.02,
-                        "chat_template_kwargs": {"reasoning_effort": "low"},
-                    },
+                    json=req_body,
                     timeout=httpx.Timeout(connect=30.0, read=None, write=None, pool=None),
                 )
                 resp.raise_for_status()
@@ -635,41 +1010,31 @@ class GGUFTranslatorAdapter(BaseTranslatorAdapter):
         glossary_block: str,
         source_lang: str,
         target_lang: str,
+        *,
+        dubbing_mode: bool = False,
     ) -> str:
-        sys_p = f"Translate one subtitle line from {source_lang} to {target_lang}. {style_text} Reply with ONLY the translated line."
+        if dubbing_mode:
+            sys_p = (
+                f"Translate one spoken dubbing line from {source_lang} to {target_lang}. {style_text} "
+                "Keep it natural spoken dialogue with NO brackets, stage directions, or notes. "
+                "Reply with ONLY the translated line."
+            )
+        else:
+            sys_p = f"Translate one subtitle line from {source_lang} to {target_lang}. {style_text} Reply with ONLY the translated line."
         usr_p = f"{glossary_block}Line: {item['text']}"
         # Must exceed reasoning_budget (768) so the model never exhausts max_tokens inside <think>
         return self._chat(sys_p, usr_p, max_tokens=1024).strip().strip('"').strip("'")
 
     @staticmethod
     def _format_glossary(glossary: list[dict[str, Any]] | None) -> str:
-        if not glossary:
-            return ""
-        lines = ["Glossary (MUST follow consistently):"]
-        for g in glossary:
-            note = f" ({g['notes']})" if g.get("notes") else ""
-            lines.append(f"- {g['source_zh']} => {g['target_id']} [{g.get('category', 'term')}]{note}")
-        return "\n".join(lines) + "\n\n"
+        return _format_glossary_text(glossary)
 
     @staticmethod
     def _format_context(
         prev_context: list[dict[str, Any]] | None,
         next_context: list[dict[str, Any]] | None,
     ) -> str:
-        parts: list[str] = []
-        if prev_context:
-            lines = ["Previous dialogue (already translated — context only, do NOT re-output):"]
-            for c in prev_context:
-                spk = f"[{c['speaker']}] " if c.get("speaker") else ""
-                lines.append(f"  {spk}{c.get('text_zh', c.get('text', ''))} => {c.get('text_translated', c.get('translation', ''))}")
-            parts.append("\n".join(lines))
-        if next_context:
-            lines = ["Upcoming dialogue (lookahead — context only, do NOT output yet):"]
-            for c in next_context:
-                spk = f"[{c['speaker']}] " if c.get("speaker") else ""
-                lines.append(f"  {spk}{c.get('text', '')}")
-            parts.append("\n".join(lines))
-        return ("\n\n".join(parts) + "\n\n") if parts else ""
+        return _format_context_text(prev_context, next_context)
 
     @staticmethod
     def _parse_json_translations(raw: str) -> list[dict[str, Any]]:

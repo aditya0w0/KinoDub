@@ -148,6 +148,13 @@ class ModelManager:
     ) -> None:
         self._registry[spec.key] = (spec, factory)
 
+    def has_model(self, model_key: str) -> bool:
+        return model_key in self._registry
+
+    @property
+    def registry(self) -> dict[str, tuple[ModelSpec, Callable[[ModelSpec], ManagedModelAdapter]]]:
+        return self._registry
+
     def list_models(self, category: str | None = None) -> list[dict[str, Any]]:
         items = [spec.to_dict() for spec, _ in self._registry.values()]
         if category:

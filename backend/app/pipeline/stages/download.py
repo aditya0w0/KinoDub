@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,12 +16,45 @@ from app.core.exceptions import InvalidMediaError, MissingAudioStreamError, Pipe
 from app.pipeline.base import PipelineStage, StageContext, StageResult
 from app.pipeline.stages.audio_extraction import SUPPORTED_VIDEO_EXTS, probe_media
 
-ALLOWED_BILIBILI_HOSTS = ("bilibili.com", "b23.tv", "bilibili.tv")
+ALLOWED_BILIBILI_HOSTS = ("bilibili.com", "b23.tv", "bilibili.tv", "bili2233.cn")
 ALLOWED_COOKIE_BROWSERS = frozenset({"edge", "chrome", "firefox", "brave", "opera", "chromium"})
 
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _DOWNLOAD_PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+_ARIA2_PCT_RE = re.compile(r"\((\d+(?:\.\d+)?)%\)(?:.*?\bDL:([^\s\]]+))?")
 _ILLEGAL_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+# Tuned for Bilibili DASH single-file .m4s streams (splits 1 throttled connection into 16)
+_ARIA2_ARGS = (
+    "aria2c:-x 16 -s 16 -k 1M -c --file-allocation=none "
+    "--max-tries=10 --retry-wait=3 --timeout=30 --connect-timeout=15 "
+    "--summary-interval=2"
+)
+
+
+def resolve_aria2c_path() -> Path | None:
+    """Locate bundled backend/bin/aria2c(.exe) first, then system PATH."""
+    backend_root = Path(__file__).resolve().parents[3]
+    for name in ("aria2c.exe", "aria2c"):
+        candidate = backend_root / "bin" / name
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("aria2c")
+    return Path(found) if found else None
+
+
+def parse_download_progress(line: str) -> tuple[float, str | None] | None:
+    """Extract (percent, optional_speed) from either yt-dlp or aria2c stdout lines."""
+    m = _DOWNLOAD_PCT_RE.search(line)
+    if m:
+        return float(m.group(1)), None
+    am = _ARIA2_PCT_RE.search(line)
+    if am:
+        pct = float(am.group(1))
+        speed = am.group(2)
+        if 0.0 <= pct <= 100.0:
+            return pct, speed
+    return None
 
 
 def validate_bilibili_url(raw_input: str) -> str:
@@ -44,7 +79,7 @@ def validate_bilibili_url(raw_input: str) -> str:
 
     if not any(host == allowed or host.endswith(f".{allowed}") for allowed in ALLOWED_BILIBILI_HOSTS):
         raise ValueError(
-            f"Unsupported host '{host}'. Only Bilibili URLs (bilibili.com, b23.tv, bilibili.tv) are allowed."
+            f"Unsupported host '{host}'. Only Bilibili URLs (bilibili.com, b23.tv, bilibili.tv, bili2233.cn) are allowed."
         )
 
     return url
@@ -183,74 +218,110 @@ class DownloadStage(PipelineStage):
         ffmpeg_bin = ctx.settings.resolved_ffmpeg()
         out_template = str(ctx.paths.input_dir / "%(title).80s [%(id)s].%(ext)s")
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "yt_dlp",
-            "--no-playlist",
-            "--newline",
-            "--windows-filenames",
-            "--concurrent-fragments",
-            "4",
-            "--merge-output-format",
-            "mp4",
-            "-f",
-            fmt_expr,
-            "-o",
-            out_template,
-        ]
-        if ffmpeg_bin:
-            cmd.extend(["--ffmpeg-location", ffmpeg_bin])
-        if browser:
-            cmd.extend(["--cookies-from-browser", browser])
-        cmd.append(url)
+        use_aria2 = not bool(ctx.config.get("disable_aria2", False))
+        aria2_path = resolve_aria2c_path() if use_aria2 else None
 
-        ctx.log(
-            f"Downloading Bilibili video ({url}) [quality={quality}"
-            + (f", cookies={browser}]..." if browser else "]..."),
-            stage=self.name,
-        )
+        def _build_cmd(with_aria2: bool) -> tuple[list[str], dict[str, str]]:
+            c = [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "--no-playlist",
+                "--newline",
+                "--windows-filenames",
+                "--retries",
+                "10",
+                "--fragment-retries",
+                "10",
+                "--concurrent-fragments",
+                "8",
+                "--buffer-size",
+                "16K",
+                "--merge-output-format",
+                "mp4",
+                "-f",
+                fmt_expr,
+                "-o",
+                out_template,
+            ]
+            env = os.environ.copy()
+            if with_aria2 and aria2_path is not None:
+                c.extend(["--downloader", "aria2c", "--downloader-args", _ARIA2_ARGS])
+                env["PATH"] = f"{aria2_path.parent}{os.pathsep}{env.get('PATH', '')}"
+            else:
+                c.extend(["--http-chunk-size", "10M"])
+            if ffmpeg_bin:
+                c.extend(["--ffmpeg-location", ffmpeg_bin])
+            if browser:
+                c.extend(["--cookies-from-browser", browser])
+            c.append(url)
+            return c, env
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        def _run_ytdlp(with_aria2: bool) -> tuple[int, list[str]]:
+            cmd, env = _build_cmd(with_aria2)
+            accel_tag = "aria2c 16x" if (with_aria2 and aria2_path is not None) else "yt-dlp native"
+            ctx.log(
+                f"Downloading Bilibili video ({url}) [quality={quality}, engine={accel_tag}"
+                + (f", cookies={browser}]..." if browser else "]..."),
+                stage=self.name,
+            )
 
-        last_logged_bucket = -1
-        tail_lines: list[str] = []
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                ctx.check_cancelled()
-                line = raw_line.strip()
-                if not line:
-                    continue
-                tail_lines.append(line)
-                if len(tail_lines) > 25:
-                    tail_lines.pop(0)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
 
-                m = _DOWNLOAD_PCT_RE.search(line)
-                if m:
-                    pct = float(m.group(1))
-                    bucket = int(pct // 10)
-                    if bucket > last_logged_bucket or pct >= 100.0:
-                        last_logged_bucket = bucket
-                        ctx.log(f"Download progress: {pct:.1f}%", stage=self.name)
-                elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
-                    ctx.log(line, stage=self.name)
-            rc = proc.wait()
-        except BaseException:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except Exception:
-                    proc.kill()
-            raise
+            last_logged_bucket = -1
+            tail_lines: list[str] = []
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    ctx.check_cancelled()
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    tail_lines.append(line)
+                    if len(tail_lines) > 25:
+                        tail_lines.pop(0)
+
+                    prog = parse_download_progress(line)
+                    if prog is not None:
+                        pct, speed = prog
+                        bucket = int(pct // 10)
+                        if bucket > last_logged_bucket or pct >= 100.0:
+                            last_logged_bucket = bucket
+                            speed_suffix = f" ({speed}/s)" if speed else ""
+                            ctx.log(f"Download progress: {pct:.1f}%{speed_suffix}", stage=self.name)
+                    elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
+                        ctx.log(line, stage=self.name)
+                rc = proc.wait()
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except Exception:
+                        proc.kill()
+                raise
+            return rc, tail_lines
+
+        used_aria2 = aria2_path is not None
+        rc, tail_lines = _run_ytdlp(with_aria2=used_aria2)
+
+        # Graceful automatic fallback to native yt-dlp if aria2c hits a CDN range/403 quirk
+        if rc != 0 and used_aria2:
+            ctx.log(
+                "aria2c download failed; automatically retrying with native yt-dlp chunked downloader...",
+                stage=self.name,
+                level="WARNING",
+            )
+            used_aria2 = False
+            rc, tail_lines = _run_ytdlp(with_aria2=False)
 
         if rc != 0:
             err_detail = " | ".join(tail_lines[-4:]) if tail_lines else f"yt-dlp exited with code {rc}"

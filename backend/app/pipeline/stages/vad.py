@@ -42,6 +42,80 @@ def split_long_regions(
     return out
 
 
+def recover_high_energy_gap_regions(
+    audio: np.ndarray,
+    sr: int,
+    existing_regions: list[dict[str, int]],
+    *,
+    min_gap_ms: int = 2000,
+    frame_ms: int = 250,
+    min_burst_ms: int = 500,
+    min_jump_db: float = 5.0,
+    min_rms_db: float = -24.0,
+    min_peak: float = 0.30,
+    pad_before_ms: int = 350,
+    pad_after_ms: int = 400,
+) -> list[dict[str, int]]:
+    """
+    Recover loud shouts/yells over BGM that Silero VAD occasionally misses (common in anime/drama).
+    Scans unvoiced gaps >= `min_gap_ms` for sustained energy bursts (>= `min_burst_ms`) that jump
+    at least `min_jump_db` above the gap's background floor. Downstream ASR discards non-speech SFX.
+    """
+    duration_ms = int(round((len(audio) / max(1, sr)) * 1000))
+    if duration_ms < min_gap_ms:
+        return []
+
+    sorted_regs = sorted(existing_regions, key=lambda r: r["start_ms"])
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for reg in sorted_regs:
+        if reg["start_ms"] - cursor >= min_gap_ms:
+            gaps.append((cursor, reg["start_ms"]))
+        cursor = max(cursor, reg["end_ms"])
+    if duration_ms - cursor >= min_gap_ms:
+        gaps.append((cursor, duration_ms))
+
+    frame_samples = max(1, int(round((frame_ms / 1000.0) * sr)))
+    min_frames = max(2, int(round(min_burst_ms / frame_ms)))
+    recovered: list[dict[str, int]] = []
+
+    for g_start, g_end in gaps:
+        s_idx = max(0, int(round((g_start / 1000.0) * sr)))
+        e_idx = min(len(audio), int(round((g_end / 1000.0) * sr)))
+        seg = audio[s_idx:e_idx]
+        n_frames = len(seg) // frame_samples
+        if n_frames < min_frames + 2:
+            continue
+
+        rms_dbs: list[float] = []
+        peaks: list[float] = []
+        for f in range(n_frames):
+            chunk = seg[f * frame_samples : (f + 1) * frame_samples]
+            rms = float(np.sqrt(np.mean(chunk * chunk)) + 1e-9)
+            rms_dbs.append(20.0 * float(np.log10(rms)))
+            peaks.append(float(np.max(np.abs(chunk))))
+
+        floor_db = float(np.percentile(rms_dbs, 40))
+        active = [
+            (db >= floor_db + min_jump_db and db >= min_rms_db and pk >= min_peak)
+            for db, pk in zip(rms_dbs, peaks)
+        ]
+
+        run_start: int | None = None
+        for f, is_hot in enumerate(active + [False]):
+            if is_hot and run_start is None:
+                run_start = f
+            elif not is_hot and run_start is not None:
+                if f - run_start >= min_frames:
+                    b_start = max(g_start, g_start + run_start * frame_ms - pad_before_ms)
+                    b_end = min(g_end, g_start + f * frame_ms + pad_after_ms)
+                    if b_end - b_start >= min_burst_ms:
+                        recovered.append({"start_ms": b_start, "end_ms": b_end})
+                run_start = None
+
+    return recovered
+
+
 def detect_speech_regions_silero(
     audio_path: Path,
     *,
@@ -85,6 +159,11 @@ def detect_speech_regions_silero(
         end_ms = min(duration_ms, int(round((item["end"] / sr) * 1000)))
         if end_ms > start_ms:
             regions.append({"start_ms": start_ms, "end_ms": end_ms})
+
+    # Recover loud anime/drama shouts over BGM that Silero VAD missed inside long gaps
+    recovered_bursts = recover_high_energy_gap_regions(audio, sr, regions)
+    if recovered_bursts:
+        regions = sorted([*regions, *recovered_bursts], key=lambda r: r["start_ms"])
 
     # If VAD found nothing on a non-empty clip (e.g., very soft whispers), fall back to chunked full span
     if not regions and duration_ms > 0:

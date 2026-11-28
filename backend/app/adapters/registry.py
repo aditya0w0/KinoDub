@@ -5,8 +5,20 @@ from __future__ import annotations
 from app.adapters.asr_funasr import FunASRNanoAdapter, SenseVoiceAdapter
 from app.adapters.asr_qwen3 import Qwen3ASRAdapter, Qwen3ForcedAlignerAdapter
 from app.adapters.decision_laya import LayaDecisionAdapter
+from app.adapters.diarization_nemotron import NemotronDiarizationAdapter
+from app.adapters.emotion_analyzer import DramaEmotionAdapter
 from app.adapters.separators import BSRoFormerSeparatorAdapter, TigerDnRSeparatorAdapter
+from app.adapters.speaker_campp import CAMPlusPlusEmbeddingAdapter
 from app.adapters.translator_gguf import GGUFTranslatorAdapter
+from app.adapters.tts_chatterbox import (
+    ChatterboxTTSAdapter,
+    MockTTSAdapter,
+    default_chatterbox_spec,
+    default_mock_tts_spec,
+)
+from app.adapters.tts_cosyvoice import CosyVoice3Adapter, default_cosyvoice3_spec
+from app.adapters.tts_qwen3 import Qwen3TTSAdapter, default_qwen3_tts_spec
+from app.adapters.vsr_watermark import VSRLaMaAdapter
 from app.config import Settings
 from app.core.hardware import HardwareMonitor
 from app.core.model_manager import ModelManager, ModelSpec, StatusCallback
@@ -160,6 +172,110 @@ def build_model_manager(
             role="decision_triage",
         ),
         lambda spec: LayaDecisionAdapter(spec),
+    )
+
+    # 6. Video Watermark Removal (VSR Big-LaMa TorchScript GPU Inpainter)
+    mm.register(
+        ModelSpec(
+            key="vsr-big-lama",
+            display_name="VSR Big-LaMa (Watermark Remover)",
+            category="inpaint",
+            model_id="fashn-ai/LaMa/big-lama.pt",
+            estimated_vram_mb=1500,
+            default_precision="float32",
+            description="VSR Big-LaMa neural inpainter for auto-detected corner Bilibili watermarks.",
+            phase=3,
+            role="watermark_removal",
+        ),
+        lambda spec: VSRLaMaAdapter(spec, models_dir=settings.resolved_models_dir()),
+    )
+
+    # 7. Speaker Diarization (NVIDIA Nemotron-3-Diarization ONNX)
+    mm.register(
+        ModelSpec(
+            key="nemotron-3-diarization",
+            display_name="Nemotron-3 Diarization (100M ONNX)",
+            category="diarization",
+            model_id="nvidia/Nemotron-3-Diarization",
+            estimated_vram_mb=900,
+            requires_gpu=False,
+            default_precision="float32",
+            description="100M Streaming Sortformer 10ms multi-speaker & overlap diarization (ONNX CUDA/CPU).",
+            phase=3,
+            role="speaker_diarization",
+        ),
+        lambda spec: NemotronDiarizationAdapter(spec, models_dir=settings.resolved_models_dir()),
+    )
+
+    # 8. Speaker Embedding (3D-Speaker CAM++ for Persistent Character Registry)
+    mm.register(
+        ModelSpec(
+            key="campp-3dspeaker",
+            display_name="3D-Speaker CAM++",
+            category="speaker_embedding",
+            model_id="iic/speech_campplus_sv_zh-cn_16k-common",
+            estimated_vram_mb=500,
+            requires_gpu=False,
+            default_precision="float32",
+            description="Mandarin-tuned CAM++ speaker embedding extractor for cross-episode character matching.",
+            phase=3,
+            role="speaker_embedding",
+        ),
+        lambda spec: CAMPlusPlusEmbeddingAdapter(spec),
+    )
+
+    # 9. Multimodal Emotion & Delivery Analyzer
+    mm.register(
+        ModelSpec(
+            key="drama-emotion-hybrid",
+            display_name="Drama Multimodal Emotion Analyzer",
+            category="emotion",
+            model_id="pipe/drama-emotion-hybrid",
+            estimated_vram_mb=0,
+            requires_gpu=False,
+            default_precision="float32",
+            description="Audio acoustics + Chinese transcript + dialogue context emotion & delivery analyzer.",
+            phase=3,
+            role="emotion_analysis",
+        ),
+        lambda spec: DramaEmotionAdapter(spec),
+    )
+
+    # 10. Pluggable Expressive TTS Adapters (Phase 5)
+    mm.register(
+        default_qwen3_tts_spec("Qwen/Qwen3-TTS-12Hz-0.6B-Base"),
+        lambda spec: Qwen3TTSAdapter(spec),
+    )
+    mm.register(
+        default_qwen3_tts_spec("Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+        lambda spec: Qwen3TTSAdapter(spec),
+    )
+    mm.register(
+        ModelSpec(
+            key="qwen3-tts-1.7b-custom",
+            display_name="Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            category="tts",
+            model_id="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            estimated_vram_mb=4600,
+            requires_gpu=True,
+            default_precision="bfloat16",
+            description="Qwen3-TTS 1.7B CustomVoice with natural-language emotion & delivery instructions.",
+            phase=5,
+            role="optional",
+        ),
+        lambda spec: Qwen3TTSAdapter(spec),
+    )
+    mm.register(
+        default_cosyvoice3_spec(),
+        lambda spec: CosyVoice3Adapter(spec),
+    )
+    mm.register(
+        default_chatterbox_spec(),
+        lambda spec: ChatterboxTTSAdapter(spec),
+    )
+    mm.register(
+        default_mock_tts_spec(),
+        lambda spec: MockTTSAdapter(spec),
     )
 
     return mm
